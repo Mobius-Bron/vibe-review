@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { adjacent, surrounding } from '../src/navigation';
 import { strict as assert } from 'node:assert';
 import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs/promises';
@@ -289,4 +290,29 @@ test('Git index differs from HEAD, literal Chinese paths, ignored files and rest
     if (path.dirname(dir) === folder && path.basename(dir).startsWith('probe-'))
       await fs.rm(dir, { recursive: true, force: true });
   }
+});
+test('change navigation respects multiline blocks, deleted lines, gaps and explicit lens position', () => {
+  const stops = [
+    { line: 2, count: 4 },
+    { line: 8, count: 0 },
+    { line: 12, count: 1 },
+  ];
+  assert.equal(adjacent(stops, 0, 1), 0);
+  assert.equal(adjacent(stops, 4, 1), 1);
+  assert.equal(adjacent(stops, 4, -1), undefined);
+  assert.equal(adjacent(stops, 7, -1), 0);
+  assert.equal(adjacent(stops, 8, -1), 0);
+  assert.equal(adjacent(stops, 8, 1), 2);
+  assert.equal(adjacent(stops, 12, 1), undefined);
+  assert.equal(adjacent(stops, 12, 1, 0), 1);
+  assert.equal(adjacent(stops, 0, -1, 2), 1);
+});
+
+test('file navigation wraps once and never revisits the starting file', () => {
+  const files = ['a', 'b', 'c'];
+  assert.deepEqual(surrounding(files, 1, 1), ['c', 'a']);
+  assert.deepEqual(surrounding(files, 1, -1), ['a', 'c']);
+  assert.deepEqual(surrounding(files, -1, -1), ['c', 'b', 'a']);
+  assert.deepEqual(surrounding(['a'], 0, 1), []);
+  assert.deepEqual(surrounding([], -1, 1), []);
 });

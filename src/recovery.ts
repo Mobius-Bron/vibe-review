@@ -2,7 +2,7 @@ import * as v from 'vscode';
 import { checkpoint, type Checkpoint } from './archive';
 import { changed, restoreMissing, readDisk } from './git';
 import { type Content, plain, same } from './review';
-import { Store, assertFresh, key, docFor, type Snapshot } from './store';
+import { Store, assertFresh, key, docFor, type FileRow, type Snapshot } from './store';
 
 export interface Plan {
   s: Snapshot;
@@ -10,6 +10,44 @@ export interface Plan {
 }
 type Confirm = (title: string, detail: string) => Promise<boolean>;
 const label = (s: Snapshot) => v.workspace.asRelativePath(s.uri);
+
+// The planned destination is the review baseline, never HEAD. This keeps staged
+// edits, the round's starting point and already accepted blocks intact.
+export async function rejectionPlan(store: Store, rows: FileRow[], expected?: ReadonlyMap<string, string>) {
+  const files = Array.from(
+    new Map(rows.filter((row) => row.state === 'pending').map((row) => [key(row.uri), row])).values()
+  );
+  if (files.length > 500) throw new Error('单次最多处理 500 个文件，请分批勾选。');
+  const scope = store.scope(),
+    head = store.headKey();
+  const plan: Plan[] = [];
+  let size = 0;
+  for (let start = 0; start < files.length; start += 4) {
+    const batch = await Promise.all(
+      files.slice(start, start + 4).map(async (row) => {
+        try {
+          const s = await store.snapshot(row.uri, true);
+          assertFresh(s, expected?.get(key(row.uri)));
+          return s;
+        } catch (e) {
+          throw new Error(
+            v.workspace.asRelativePath(row.uri) +
+              ' 无法安全打回，尚未改动文件。请刷新或只勾选其他文件。' +
+              (e as Error).message
+          );
+        }
+      })
+    );
+    for (const s of batch) {
+      if (same(s.base, s.current)) continue;
+      size += (s.base?.length ?? 0) + (s.current?.length ?? 0);
+      if (size > 32 * 1024 * 1024) throw new Error('超出快照容量，请分批勾选。');
+      plan.push({ s, desired: s.base });
+    }
+  }
+  if (store.scope() !== scope || store.headKey() !== head) throw new Error(changed);
+  return plan;
+}
 
 export async function recover(
   store: Store,
@@ -34,6 +72,7 @@ export async function recover(
   const drops = plan.filter((x) => x.desired === null).length;
   const detail =
     '将先备份当前版本，然后把结果写入磁盘。' +
+    (action.startsWith('打回') ? '只处理待审部分，保留已确认的代码和 Git 暂存区。' : '') +
     (drops ? ' 其中 ' + drops + ' 个文件将移到回收站。' : '') +
     '\n\n' +
     names.join('\n');

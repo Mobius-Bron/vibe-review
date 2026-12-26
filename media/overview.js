@@ -27,6 +27,9 @@ let batchIds = [],
 let checkedIds = [];
 let previousPath = '',
   previousStamp = '';
+let focusPart = 0,
+  jumpTo = null,
+  visibleIds = [];
 const stats = new Map(),
   badges = new Map();
 const post = (action, extra = {}) => api.postMessage({ version, id: selected, stamp, action, ...extra });
@@ -88,19 +91,70 @@ function batchButtons() {
   button.title = filtered ? '仅确认当前搜索结果中的待审文件' : '确认全部待审的新增、修改和删除，不暂存或提交';
   byId('undo').disabled = batchBusy;
   if (checkedIds.length) button.title = '确认所有已勾选的文件（包括搜索范围外的勾选项）';
-  byId('rejectSelected').hidden = !checkedIds.length;
-  byId('rejectSelected').disabled = batchBusy;
+  const reject = byId('rejectSelected');
+  reject.textContent = checkedIds.length
+    ? '打回选中 (' + checkedIds.length + ')'
+    : (filtered ? '打回匹配项' : '打回全部') + ' (' + batchIds.length + ')';
+  reject.title =
+    (checkedIds.length ? '只处理勾选的文件' : filtered ? '只处理搜索结果中的待审文件' : '处理全部待审文件') +
+    '，确认清单后先备份再打回';
+  reject.disabled = button.disabled;
 }
 
-function select(id) {
+function select(id, edge = null) {
   const file = files[id];
   if (!file) return;
+  jumpTo = edge;
   selected = id;
   stamp = '';
   for (const el of ui.files.querySelectorAll('button'))
     el.setAttribute('aria-current', String(Number(el.dataset.id) === id));
   if (previousPath !== file.path) loading();
   post('select');
+}
+function locate(index, scroll = true) {
+  const sections = Array.from(ui.diff.querySelectorAll('.hunk'));
+  if (!sections.length) return;
+  focusPart = Math.max(0, Math.min(index, sections.length - 1));
+  sections.forEach((el, i) => el.classList.toggle('current', i === focusPart));
+  const counter = byId('partNumber');
+  if (counter) counter.textContent = focusPart + 1 + ' / ' + sections.length;
+  if (scroll) sections[focusPart].scrollIntoView({ block: 'start' });
+}
+function step(direction, byFile = false) {
+  const n = ui.diff.querySelectorAll('.hunk').length;
+  const line = focusPart + direction;
+  if (!byFile && line >= 0 && line < n) {
+    locate(line);
+    return;
+  }
+  const pending = visibleIds.filter((id) => files[id].state === 'pending' && stats.get(id) !== null);
+  const order = pending.length ? pending : visibleIds;
+  if (!order.length) return;
+  const from = order.indexOf(selected);
+  const id =
+    order[
+      from < 0 ? (direction > 0 ? 0 : order.length - 1) : (from + direction + order.length) % order.length
+    ];
+  if (id === selected) {
+    if (!byFile) locate(direction > 0 ? 0 : n - 1);
+    return;
+  }
+  select(id, direction);
+  ui.files.querySelector('[aria-current=true]')?.scrollIntoView({ block: 'nearest' });
+}
+function navigation() {
+  const nav = make('div', 'quick-nav');
+  const counter = make('span', 'part-number', '—');
+  counter.id = 'partNumber';
+  nav.append(
+    button('‹ 上个文件', () => step(-1, true)),
+    button('↑ 上一处', () => step(-1)),
+    counter,
+    button('↓ 下一处', () => step(1)),
+    button('下个文件 ›', () => step(1, true))
+  );
+  return nav;
 }
 function loading() {
   ui.header.replaceChildren();
@@ -120,6 +174,7 @@ function renderList() {
   byId('pending').setAttribute('aria-pressed', String(onlyPending));
   const fragment = document.createDocumentFragment();
   badges.clear();
+  visibleIds = [];
   for (const category of categories) {
     const matches = list.filter((f) => f.category === category.kind);
     if (!matches.length) continue;
@@ -127,6 +182,7 @@ function renderList() {
     heading.append(make('span', '', category.label), make('span', '', String(matches.length)));
     fragment.append(heading);
     for (const f of matches) {
+      visibleIds.push(f.id);
       const el = button('', () => select(f.id), 'file', f.path + ' · 单击预览，双击打开文件');
       el.dataset.id = String(f.id);
       el.setAttribute('aria-current', String(f.id === selected));
@@ -204,6 +260,7 @@ function display(data) {
   )
     return;
   const scroll = previousPath === f.path ? ui.diff.scrollTop : 0;
+  if (previousPath !== f.path) focusPart = 0;
   previousPath = f.path;
   previousStamp = stamp;
   const pending = f.state === 'pending';
@@ -228,18 +285,19 @@ function display(data) {
   if (!data.error && pending && data.value.count) {
     const fileActions = make('div', 'actions');
     fileActions.append(
-      button('打回文件', () => post('rejectFile'), 'danger', '打回该文件全部待审改动'),
-      button('确认文件', () => post('acceptFile'), 'primary', '确认该文件全部待审改动')
+      button('打回本文件', () => post('rejectFile'), 'danger secondary', '打回该文件全部待审改动'),
+      button('确认本文件', () => post('acceptFile'), 'primary', '确认该文件全部待审改动')
     );
     bar.append(fileActions);
   }
-  ui.header.append(bar);
+  ui.header.append(bar, navigation());
   const fragment = document.createDocumentFragment();
   if (data.error || !data.parts?.length) {
     fragment.append(make('p', 'empty', data.error || '无文本差异，可能仅有文件属性的改变。'));
   } else {
     for (const part of data.parts) {
       const section = make('article', 'hunk');
+      section.addEventListener('pointerdown', () => locate(part.index, false));
       const head = make('div', 'bar hunk-title');
       const loc = make('div', 'description');
       loc.append(
@@ -275,6 +333,8 @@ function display(data) {
   }
   ui.diff.replaceChildren(fragment);
   ui.diff.scrollTop = scroll;
+  locate(jumpTo === -1 ? Number.MAX_SAFE_INTEGER : jumpTo === 1 ? 0 : focusPart, jumpTo !== null);
+  jumpTo = null;
 }
 
 byId('refresh').onclick = () => post('refresh');
@@ -283,10 +343,10 @@ byId('selectAll').onclick = () => post('checkList', { ids: batchIds });
 byId('selectNone').onclick = () => post('checkList', { ids: [] });
 byId('invert').onclick = () => post('checkList', { ids: batchIds.filter((id) => !checkedIds.includes(id)) });
 byId('rejectSelected').onclick = () => {
-  if (batchBusy || !checkedIds.length) return;
+  if (batchBusy || (!batchIds.length && !checkedIds.length)) return;
   batchBusy = true;
   batchButtons();
-  post('rejectSelected');
+  post('rejectAll', { ids: checkedIds.length ? checkedIds : batchIds });
 };
 byId('acceptAll').onclick = () => {
   if (batchBusy || (!batchIds.length && !checkedIds.length)) return;
@@ -321,6 +381,10 @@ ui.files.addEventListener('keydown', (event) => {
   }
 });
 window.addEventListener('message', ({ data }) => {
+  if (data.kind === 'navigate') {
+    step(data.direction, data.byFile);
+    return;
+  }
   if (data.kind === 'batchEnd') {
     batchBusy = false;
     batchButtons();

@@ -11,8 +11,8 @@ import {
   type FileVersion,
   type State,
 } from './archive';
-import { Store, key, type FileRow } from './store';
-import { recover, type Plan } from './recovery';
+import { Store, key, type Snapshot, type FileRow } from './store';
+import { recover, rejectionPlan, type Plan } from './recovery';
 import { readDisk, changed, token } from './git';
 import { plain, same, type Content } from './review';
 import { countLabel, fileCounts } from './presentation';
@@ -378,14 +378,18 @@ export class History implements v.TreeDataProvider<HistoryNode>, v.Disposable {
     return this.apply(plan, side === 'before' ? '回退到修改前' : '恢复快照');
   }
 
-  async rejectSelected(rows: FileRow[]) {
-    const plan: Plan[] = [];
-    for (const row of rows) {
-      if (row.state !== 'pending') continue;
-      const s = await this.store.snapshot(row.uri, true);
-      if (!same(s.base, s.current)) plan.push({ s, desired: s.base });
-    }
-    return this.apply(plan, '打回选中改动');
+  async backupFile(s: Snapshot) {
+    const file = key(s.uri);
+    await this.add(
+      checkpoint('backup', '打回前备份 · ' + path.basename(file), '恢复此快照可找回操作前的内容。', [
+        { file, id: s.id, before: s.base, after: s.current },
+      ])
+    );
+  }
+
+  async rejectSelected(rows: FileRow[], action = '打回选中改动', expected?: ReadonlyMap<string, string>) {
+    const plan = await rejectionPlan(this.store, rows, expected);
+    return this.apply(plan, action);
   }
 
   private async apply(plan: Plan[], action: string) {

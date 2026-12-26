@@ -143,6 +143,8 @@ export class Inline implements v.TextDocumentContentProvider, v.CodeLensProvider
       stamp: m.stamp,
       index: index < 0 ? undefined : index,
       line: m.data.source[line] ?? 0,
+      cursor: line,
+      stops: m.data.parts.map((p) => ({ line: p.start, count: p.end - p.start })),
     };
   }
   advance(uri: v.Uri, index: number) {

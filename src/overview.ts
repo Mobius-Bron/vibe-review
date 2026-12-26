@@ -43,7 +43,7 @@ function page(webview: v.Webview, media: v.Uri) {
   <div class="toolbar">
     <div id="summary" aria-live="polite"></div>
     <button id="acceptAll" class="primary" disabled>一键确认全部</button>
-    <button id="rejectSelected" class="danger" hidden>打回选中</button>
+    <button id="rejectSelected" class="danger secondary" disabled>打回全部</button>
     <button id="undo" class="secondary" hidden>撤销确认</button>
     <button id="refresh" title="刷新 Git 文件状态" aria-label="刷新">
       <svg width="15" height="15" viewBox="0 0 16 16" stroke="currentColor" fill="none" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 6A5.7 5.7 0 1 0 13 11M13.5 2v4h-4"/></svg>
@@ -88,6 +88,9 @@ export class Overview implements v.Disposable {
   ) {}
   get active() {
     return !!this.panel?.active;
+  }
+  navigate(direction: number, byFile: boolean) {
+    this.send({ kind: 'navigate', direction, byFile });
   }
   dispose() {
     this.panel?.dispose();
@@ -163,16 +166,7 @@ export class Overview implements v.Disposable {
         this.rows.filter((_, i) => ids.has(i)).map((f) => f.uri)
       );
     }
-    if (msg.action === 'rejectSelected') {
-      try {
-        if (msg.version === this.version && this.tree.chosen.length)
-          await v.commands.executeCommand('vibeReview.rejectSelected');
-      } finally {
-        this.send({ kind: 'batchEnd' });
-      }
-      return;
-    }
-    if (msg.action === 'acceptAll' || msg.action === 'undo') {
+    if (msg.action === 'acceptAll' || msg.action === 'rejectAll' || msg.action === 'undo') {
       try {
         if (msg.version !== this.version) return;
         if (msg.action === 'undo') return await v.commands.executeCommand('vibeReview.undo');
@@ -182,10 +176,11 @@ export class Overview implements v.Disposable {
         const expected = new Map<string, string>();
         for (const row of files) {
           const file = key(row.uri);
-          const stamp = file === this.selected ? this.currentStamp : this.stats.get(file)?.stamp;
+          const stamp =
+            (file === this.selected ? this.currentStamp : undefined) ?? this.stats.get(file)?.stamp;
           if (stamp) expected.set(file, stamp);
         }
-        if (files.length) await v.commands.executeCommand('vibeReview.acceptAll', { files, expected });
+        if (files.length) await v.commands.executeCommand('vibeReview.' + msg.action, { files, expected });
       } finally {
         this.send({ kind: 'batchEnd' });
       }

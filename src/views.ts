@@ -96,6 +96,16 @@ export class ReviewTree implements v.TreeDataProvider<ReviewNode> {
   get visibleFiles() {
     return [...this.rows.values()].filter((f) => !this.onlyPending || f.state === 'pending');
   }
+  pendingOrder() {
+    const files: FileRow[] = [];
+    const visit = (node: FileRow | Directory) => {
+      if (node.kind === 'directory') node.children.forEach(visit);
+      else if (node.state === 'pending') files.push(node);
+    };
+    if (this.treeLayout) this.roots.forEach(visit);
+    else for (const group of this.groups) group.files.forEach(visit);
+    return files;
+  }
   get chosen() {
     return [...this.rows.values()].filter((f) => f.state === 'pending' && this.selected.has(key(f.uri)));
   }
@@ -163,7 +173,7 @@ export class ReviewTree implements v.TreeDataProvider<ReviewNode> {
       const item = this.getTreeItem(node);
       if (node.kind === 'file') {
         item.collapsibleState = v.TreeItemCollapsibleState.None;
-        item.contextValue = 'sourceFile';
+        item.contextValue = node.state === 'pending' ? 'sourcePending' : 'sourceFile';
       }
       return item;
     },
@@ -431,7 +441,7 @@ export class Editors implements v.CodeLensProvider, v.TextDocumentContentProvide
 
   async provideCodeLenses(doc: v.TextDocument, cancel: v.CancellationToken) {
     if (!v.workspace.getConfiguration('vibeReview').get('codeLens', true)) return [];
-    const empty = doc.uri.scheme === scheme && doc.uri.query === 'empty';
+    const empty = doc.uri.scheme === scheme && ['empty', 'deleted'].includes(doc.uri.query);
     if (doc.uri.scheme !== 'file' && !empty) return [];
     const uri = empty ? fileUri(doc.uri) : doc.uri;
     if (!this.tree.rows.has(key(uri)) && !doc.isDirty && !this.store.session.anchors.has(key(uri))) return [];
@@ -451,7 +461,12 @@ export class Editors implements v.CodeLensProvider, v.TextDocumentContentProvide
         result.push(
           new v.CodeLens(range, action('inline', '$(diff-single) 行内对比 ' + count, target)),
           new v.CodeLens(range, action('accept', '$(check) ' + accept, target)),
-          new v.CodeLens(range, action('reject', '$(discard) ' + reject, target))
+          new v.CodeLens(range, action('reject', '$(discard) ' + reject, target)),
+          new v.CodeLens(range, action('prev', '$(arrow-up) 上一处', target)),
+          new v.CodeLens(
+            range,
+            action('next', '$(arrow-down) 下一处  ' + (index + 1) + '/' + parts.length, target)
+          )
         );
       }
       return result;

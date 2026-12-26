@@ -1,7 +1,7 @@
 {
   "name": "vibe-review",
   "displayName": "Vibe Review · 改动审查",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "在 VS Code 中审查 AI、外部工具和手写的文件改动。逐块确认或打回，保留每轮开始前的工作。",
   "publisher": "vscodetool",
   "private": true,
@@ -134,13 +134,13 @@
       },
       {
         "command": "vibeReview.acceptFile",
-        "title": "确认整个文件",
+        "title": "确认本文件的全部待审改动",
         "category": "Vibe Review",
         "icon": "$(check-all)"
       },
       {
         "command": "vibeReview.rejectFile",
-        "title": "打回整个文件的待审改动",
+        "title": "打回本文件的全部待审改动",
         "category": "Vibe Review",
         "icon": "$(discard)"
       },
@@ -287,6 +287,24 @@
         "title": "恢复到快照内容",
         "category": "Vibe Review",
         "icon": "$(history)"
+      },
+      {
+        "command": "vibeReview.prevFile",
+        "title": "上一个待审文件",
+        "icon": "$(chevron-left)",
+        "category": "Vibe Review"
+      },
+      {
+        "command": "vibeReview.nextFile",
+        "title": "下一个待审文件",
+        "icon": "$(chevron-right)",
+        "category": "Vibe Review"
+      },
+      {
+        "command": "vibeReview.rejectAll",
+        "title": "打回全部待审文件（全部否决并备份）",
+        "icon": "$(discard)",
+        "category": "Vibe Review"
       }
     ],
     "viewsContainers": {
@@ -497,6 +515,31 @@
           "command": "vibeReview.compareSnapshots",
           "when": "view == vibeReview.history && vibeReview.hasRepo",
           "group": "navigation@2"
+        },
+        {
+          "command": "vibeReview.rejectAll",
+          "when": "(view == vibeReview.files || view == vibeReview.explorer) && vibeReview.hasPending && !vibeReview.selected",
+          "group": "navigation@1"
+        },
+        {
+          "command": "vibeReview.prevFile",
+          "when": "(view == vibeReview.files || view == vibeReview.explorer) && vibeReview.hasPending",
+          "group": "jump@1"
+        },
+        {
+          "command": "vibeReview.nextFile",
+          "when": "(view == vibeReview.files || view == vibeReview.explorer) && vibeReview.hasPending",
+          "group": "jump@2"
+        },
+        {
+          "command": "vibeReview.prev",
+          "when": "(view == vibeReview.files || view == vibeReview.explorer) && vibeReview.hasPending",
+          "group": "jump@3"
+        },
+        {
+          "command": "vibeReview.next",
+          "when": "(view == vibeReview.files || view == vibeReview.explorer) && vibeReview.hasPending",
+          "group": "jump@4"
         }
       ],
       "view/item/context": [
@@ -512,22 +555,22 @@
         },
         {
           "command": "vibeReview.open",
-          "when": "view == vibeReview.explorer && viewItem == sourceFile",
+          "when": "view == vibeReview.explorer && (viewItem == sourceFile || viewItem == sourcePending)",
           "group": "open@1"
         },
         {
           "command": "vibeReview.compare",
-          "when": "view == vibeReview.explorer && viewItem == sourceFile",
+          "when": "view == vibeReview.explorer && (viewItem == sourceFile || viewItem == sourcePending)",
           "group": "open@2"
         },
         {
           "command": "vibeReview.acceptFile",
-          "when": "(view == vibeReview.files || view == vibeReview.explorer) && (viewItem == pending || viewItem == pendingDeleted)",
+          "when": "(view == vibeReview.files || view == vibeReview.explorer) && (viewItem == pending || viewItem == sourcePending || viewItem == pendingDeleted)",
           "group": "inline@1"
         },
         {
           "command": "vibeReview.rejectFile",
-          "when": "(view == vibeReview.files || view == vibeReview.explorer) && (viewItem == pending || viewItem == pendingDeleted)",
+          "when": "(view == vibeReview.files || view == vibeReview.explorer) && (viewItem == pending || viewItem == sourcePending || viewItem == pendingDeleted)",
           "group": "inline@2"
         },
         {
@@ -562,12 +605,12 @@
         },
         {
           "command": "vibeReview.inline",
-          "when": "(view == vibeReview.files || view == vibeReview.explorer) && vibeReview.hasRepo && (viewItem == pending || viewItem == sourceFile || viewItem == pendingDeleted || viewItem == reviewed || viewItem == staged)",
+          "when": "(view == vibeReview.files || view == vibeReview.explorer) && vibeReview.hasRepo && (viewItem == pending || (viewItem == sourceFile || viewItem == sourcePending) || viewItem == pendingDeleted || viewItem == reviewed || viewItem == staged)",
           "group": "open@0"
         },
         {
           "command": "vibeReview.ignore",
-          "when": "(view == vibeReview.files || view == vibeReview.explorer) && vibeReview.hasRepo && (viewItem == pending || viewItem == sourceFile || viewItem == pendingDeleted || viewItem == reviewed || viewItem == staged)",
+          "when": "(view == vibeReview.files || view == vibeReview.explorer) && vibeReview.hasRepo && (viewItem == pending || (viewItem == sourceFile || viewItem == sourcePending) || viewItem == pendingDeleted || viewItem == reviewed || viewItem == staged)",
           "group": "ignore@1"
         },
         {
@@ -590,27 +633,7 @@
         {
           "command": "vibeReview.open",
           "when": "vibeReview.hasRepo && resourceScheme == file && !isInDiffEditor",
-          "group": "navigation@1"
-        },
-        {
-          "command": "vibeReview.prev",
-          "when": "vibeReview.inReview",
-          "group": "navigation@1"
-        },
-        {
-          "command": "vibeReview.next",
-          "when": "vibeReview.inReview",
-          "group": "navigation@2"
-        },
-        {
-          "command": "vibeReview.acceptFile",
-          "when": "vibeReview.inReview",
-          "group": "navigation@3"
-        },
-        {
-          "command": "vibeReview.rejectFile",
-          "when": "vibeReview.inReview",
-          "group": "navigation@4"
+          "group": "vibe@1"
         },
         {
           "command": "vibeReview.inline",
@@ -621,16 +644,6 @@
           "command": "vibeReview.editSource",
           "when": "resourceScheme == vibe-inline",
           "group": "navigation@0"
-        },
-        {
-          "command": "vibeReview.prev",
-          "when": "resourceScheme == vibe-inline",
-          "group": "navigation@1"
-        },
-        {
-          "command": "vibeReview.next",
-          "when": "resourceScheme == vibe-inline",
-          "group": "navigation@2"
         },
         {
           "command": "vibeReview.accept",
@@ -646,6 +659,36 @@
           "command": "vibeReview.toggleHighlights",
           "when": "resourceScheme == vibe-inline",
           "group": "navigation@5"
+        },
+        {
+          "command": "vibeReview.prev",
+          "when": "vibeReview.currentPending && (resourceScheme == file || resourceScheme == vibe-inline || resourceScheme == vibe-review)",
+          "group": "navigation@1"
+        },
+        {
+          "command": "vibeReview.next",
+          "when": "vibeReview.currentPending && (resourceScheme == file || resourceScheme == vibe-inline || resourceScheme == vibe-review)",
+          "group": "navigation@2"
+        },
+        {
+          "command": "vibeReview.acceptFile",
+          "when": "vibeReview.currentPending && (resourceScheme == file || resourceScheme == vibe-inline || resourceScheme == vibe-review)",
+          "group": "navigation@3"
+        },
+        {
+          "command": "vibeReview.rejectFile",
+          "when": "vibeReview.currentPending && (resourceScheme == file || resourceScheme == vibe-inline || resourceScheme == vibe-review)",
+          "group": "navigation@4"
+        },
+        {
+          "command": "vibeReview.prevFile",
+          "when": "vibeReview.currentPending && (resourceScheme == file || resourceScheme == vibe-inline || resourceScheme == vibe-review)",
+          "group": "vibe@5"
+        },
+        {
+          "command": "vibeReview.nextFile",
+          "when": "vibeReview.currentPending && (resourceScheme == file || resourceScheme == vibe-inline || resourceScheme == vibe-review)",
+          "group": "vibe@6"
         }
       ],
       "editor/context": [
@@ -673,6 +716,36 @@
           "command": "vibeReview.inline",
           "when": "vibeReview.hasRepo && resourceScheme == file",
           "group": "vibe@0"
+        },
+        {
+          "command": "vibeReview.prev",
+          "when": "vibeReview.currentPending && (resourceScheme == file || resourceScheme == vibe-inline || resourceScheme == vibe-review)",
+          "group": "vibeAction@1"
+        },
+        {
+          "command": "vibeReview.next",
+          "when": "vibeReview.currentPending && (resourceScheme == file || resourceScheme == vibe-inline || resourceScheme == vibe-review)",
+          "group": "vibeAction@2"
+        },
+        {
+          "command": "vibeReview.acceptFile",
+          "when": "vibeReview.currentPending && (resourceScheme == file || resourceScheme == vibe-inline || resourceScheme == vibe-review)",
+          "group": "vibeAction@3"
+        },
+        {
+          "command": "vibeReview.rejectFile",
+          "when": "vibeReview.currentPending && (resourceScheme == file || resourceScheme == vibe-inline || resourceScheme == vibe-review)",
+          "group": "vibeAction@4"
+        },
+        {
+          "command": "vibeReview.prevFile",
+          "when": "vibeReview.currentPending && (resourceScheme == file || resourceScheme == vibe-inline || resourceScheme == vibe-review)",
+          "group": "vibeAction@5"
+        },
+        {
+          "command": "vibeReview.nextFile",
+          "when": "vibeReview.currentPending && (resourceScheme == file || resourceScheme == vibe-inline || resourceScheme == vibe-review)",
+          "group": "vibeAction@6"
         }
       ],
       "explorer/context": [
@@ -735,7 +808,29 @@
           "description": "每个工作区和分支组合保留的快照数，包括操作前备份。超过总容量限制时优先保留较新的记录。"
         }
       }
-    }
+    },
+    "keybindings": [
+      {
+        "command": "vibeReview.prev",
+        "key": "ctrl+alt+[",
+        "when": "vibeReview.hasPending && editorTextFocus && (resourceScheme == file || resourceScheme == vibe-inline || resourceScheme == vibe-review)"
+      },
+      {
+        "command": "vibeReview.next",
+        "key": "ctrl+alt+]",
+        "when": "vibeReview.hasPending && editorTextFocus && (resourceScheme == file || resourceScheme == vibe-inline || resourceScheme == vibe-review)"
+      },
+      {
+        "command": "vibeReview.prevFile",
+        "key": "ctrl+alt+shift+[",
+        "when": "vibeReview.hasPending && editorTextFocus && (resourceScheme == file || resourceScheme == vibe-inline || resourceScheme == vibe-review)"
+      },
+      {
+        "command": "vibeReview.nextFile",
+        "key": "ctrl+alt+shift+]",
+        "when": "vibeReview.hasPending && editorTextFocus && (resourceScheme == file || resourceScheme == vibe-inline || resourceScheme == vibe-review)"
+      }
+    ]
   },
   "scripts": {
     "check": "tsc --noEmit",

@@ -102,7 +102,7 @@ exports.run = async () => {
       // Run the same recovery engine inside the real host. Only the modal and backup sink
       // are substituted here, exclusively in the disposable fixture.
       const { Store } = require('../.test/src/store.js');
-      const { recover } = require('../.test/src/recovery.js');
+      const { recover, rejectionPlan } = require('../.test/src/recovery.js');
       const model = new Store(api);
       const tree = git(folder, 'write-tree');
       const backup = [];
@@ -147,6 +147,37 @@ exports.run = async () => {
       log(
         'PASS recovery: cancel, backup failure, two-file restore, undo from backup, concurrent edits and index protection'
       );
+      const modified = uri('incoming/0.txt'),
+        gone = uri('incoming/1.txt'),
+        staged = uri('incoming/2.txt');
+      fs.writeFileSync(modified.fsPath, 'first\nmiddle\nlast\n');
+      fs.writeFileSync(staged.fsPath, 'only staged\n');
+      git(folder, 'add', '--', 'incoming/0.txt', 'incoming/2.txt');
+      const beforeTree = git(folder, 'write-tree');
+      fs.writeFileSync(modified.fsPath, 'accepted\nmiddle\nreject me\n');
+      fs.unlinkSync(gone.fsPath);
+      const baseline = await model.snapshot(modified, true);
+      model.session.accept(modified.fsPath, { id: baseline.id, text: 'accepted\nmiddle\nlast\n' });
+      await model.refresh();
+      const rows = await model.rows();
+      const sample = [modified, gone, staged, newFile].map((u) => rows.get(u.fsPath));
+      assert.equal(sample[2].state, 'staged');
+      const reject = await rejectionPlan(model, sample);
+      assert.equal(reject.length, 3);
+      assert.equal(reject.find((p) => p.s.uri.fsPath === newFile.fsPath).desired, null);
+      await assert.rejects(rejectionPlan(model, sample, new Map([[modified.fsPath, 'stale']])));
+      assert.equal(await run(reject, async () => false), 0);
+      assert.equal(fs.existsSync(newFile.fsPath), true);
+      assert.equal(await run(reject.slice(0, 1)), 1);
+      assert.equal(fs.readFileSync(modified.fsPath, 'utf8'), 'accepted\nmiddle\nlast\n');
+      assert.equal(fs.existsSync(gone.fsPath), false);
+      assert.equal(await run(reject.slice(1)), 2);
+      assert.equal(fs.readFileSync(gone.fsPath, 'utf8'), 'remote 1\n');
+      assert.equal(fs.existsSync(newFile.fsPath), false);
+      assert.equal(backup.at(-1).files.find((f) => f.file === newFile.fsPath).after, 'restored file\n');
+      assert.equal(fs.readFileSync(staged.fsPath, 'utf8'), 'only staged\n');
+      assert.equal(git(folder, 'write-tree'), beforeTree);
+      log('PASS reject scope, new file removal, deletion restoration, accepted block and staging protection');
       log('ALL HOST TESTS PASSED');
       return;
     }
@@ -191,6 +222,22 @@ exports.run = async () => {
     );
     const getLens = async (name) => (await lenses()).find((x) => x.command?.command === 'vibeReview.' + name);
     const runLens = (l) => v.commands.executeCommand(l.command.command, ...l.command.arguments);
+    await cmd('next');
+    assert.equal(v.window.activeTextEditor.selection.active.line, 6);
+    await cmd('prev');
+    assert.equal(v.window.activeTextEditor.selection.active.line, 0);
+    await cmd('nextFile');
+    await until(
+      () => active()?.uri.scheme === 'vibe-inline' && active().uri.fsPath !== user.fsPath,
+      'inline next file'
+    );
+    await cmd('prevFile');
+    await until(
+      () => active()?.uri.fsPath === user.fsPath && active().uri.scheme === 'vibe-inline',
+      'inline previous file'
+    );
+    await cmd('prev');
+    log('PASS quick navigation within and between unified editors');
     await runLens(await getLens('fold'));
     await until(() => active().getText().includes('已折叠 2 行'), 'fold old lines');
     await runLens(await getLens('fold'));

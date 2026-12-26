@@ -18,6 +18,7 @@ import { Highlights } from './highlights';
 import { Overview } from './overview';
 import { History, type HistoryNode } from './history';
 import { Inline, inlineScheme } from './inline';
+import { adjacent, surrounding, type Direction } from './navigation';
 
 type Argument = v.Uri | { uri: v.Uri; stamp?: string; index?: number } | undefined;
 
@@ -34,7 +35,8 @@ function cursorSide(s: Snapshot) {
   const editor = v.window.activeTextEditor;
   if (!editor || key(currentFile(editor.document.uri)) !== key(s.uri))
     throw new Error('请先在对比页面中选择一处改动。');
-  const left = editor.document.uri.scheme === 'vibe-review' && editor.document.uri.query === 'base';
+  const left =
+    editor.document.uri.scheme === 'vibe-review' && ['base', 'deleted'].includes(editor.document.uri.query);
   if (plain(editor.document.getText()) !== plain(left ? s.base : s.current)) throw new Error(changed);
   return {
     line: editor.selection.active.line,
@@ -130,9 +132,34 @@ class Workbench {
       item.command = 'vibeReview.' + id;
       return item;
     });
+    const fileButtons = [
+      ['prev', '$(arrow-up) 上一处', '上一处待审改动'],
+      ['next', '$(arrow-down) 下一处', '下一处待审改动'],
+      ['acceptFile', '$(check-all) 确认本文件', '只确认当前文件的全部待审改动'],
+      ['rejectFile', '$(discard) 打回本文件', '只打回当前文件的全部待审改动，操作前自动备份'],
+    ].map(([id, text, tooltip], i) => {
+      const item = v.window.createStatusBarItem('vibeReview.' + id, v.StatusBarAlignment.Left, 42 - i);
+      item.name = 'Vibe Review · ' + tooltip;
+      item.text = text;
+      item.tooltip = tooltip;
+      item.command = 'vibeReview.' + id;
+      return item;
+    });
     const contextChanged = () => {
       const review = activeReview();
-      const inline = v.window.activeTextEditor?.document.uri.scheme === inlineScheme;
+      const doc = v.window.activeTextEditor?.document;
+      const inline = doc?.uri.scheme === inlineScheme;
+      const current =
+        review ??
+        (doc &&
+        (inline ||
+          doc.uri.scheme === 'file' ||
+          (doc.uri.scheme === 'vibe-review' && doc.uri.query === 'deleted'))
+          ? currentFile(doc.uri)
+          : undefined);
+      const pending = !!current && this.tree.rows.get(key(current))?.state === 'pending';
+      for (const item of fileButtons) pending ? item.show() : item.hide();
+      void v.commands.executeCommand('setContext', 'vibeReview.currentPending', pending);
       void v.commands.executeCommand('setContext', 'vibeReview.inInline', inline);
       for (const b of buttons) {
         if (review && this.tree.rows.get(key(review))?.state === 'pending') b.show();
@@ -149,6 +176,7 @@ class Workbench {
       this.status,
       this.tree.didChange,
       ...buttons,
+      ...fileButtons,
       this.tree.didChange.event(contextChanged),
       this.explorer.onDidChangeVisibility(({ visible }) => {
         if (visible) void this.countFiles();
@@ -429,6 +457,9 @@ class Workbench {
           (arg) => this.decide(arg, accept, whole),
           true
         );
+    command('rejectAll', (arg) => this.rejectAll(arg), true);
+    command('nextFile', () => this.navigate(1, undefined, true));
+    command('prevFile', () => this.navigate(-1, undefined, true));
     command('next', (arg) => this.navigate(1, arg));
     command('prev', (arg) => this.navigate(-1, arg));
     this.schedule();
@@ -619,38 +650,101 @@ class Workbench {
     this.schedule();
   }
 
-  private async navigate(direction: number, arg?: Argument) {
-    const uri = currentFile();
-    const s = await this.store.snapshot(uri, true);
-    const inline = this.inline.target();
-    if (inline) {
-      const t = arg && 'uri' in arg ? arg : inline;
-      assertFresh(s, t.stamp);
-      const parts = changes(s);
-      if (parts.length)
-        this.inline.advance(
-          uri,
-          ((t.index ?? (direction > 0 ? -1 : 0)) + direction + parts.length) % parts.length
-        );
+  private async rejectAll(arg: Argument) {
+    const subset =
+      arg && typeof arg === 'object' && 'files' in arg
+        ? (arg as { files: FileRow[]; expected?: Map<string, string> })
+        : undefined;
+    if (!this.tree.rows.size && !subset) await this.render();
+    const allowed = subset ? new Set(subset.files.map((r) => key(r.uri))) : undefined;
+    const pending = this.tree.pendingOrder();
+    const rows = pending.filter((r) => !allowed || allowed.has(key(r.uri)));
+    if (!rows.length) {
+      this.notice('没有待打回的文件。');
+      return 0;
+    }
+    const title =
+      rows.length === pending.length
+        ? '打回全部待审改动'
+        : rows.every((r) => this.tree.selected.has(key(r.uri)))
+          ? '打回选中文件'
+          : '打回匹配文件';
+    try {
+      const n = await this.history.rejectSelected(rows, title, subset?.expected);
+      if (n) this.notice('已打回 ' + n + ' 个文件 · 可在修改历史中恢复操作前备份。');
+      return n;
+    } finally {
+      await this.render();
+    }
+  }
+
+  private async navigate(direction: Direction, arg?: Argument, byFile = false) {
+    if (this.overview.active) {
+      this.overview.navigate(direction, byFile);
       return;
     }
-    const { line, first } = cursorSide(s);
-    const parts = changes(s);
-    const candidates = parts.map((b, index) => ({ line: first(b), index }));
-    if (direction < 0) candidates.reverse();
-    const pick = candidates.find((x) => (x.line - line) * direction > 0);
-    if (pick) return this.editors.open(s, pick.index);
-    const pending = [...this.tree.rows.values()].filter((x) => x.state === 'pending');
-    if (direction < 0) pending.reverse();
-    const current = pending.findIndex((x) => key(x.uri) === key(uri));
-    const other = pending[(current + 1) % pending.length];
-    if (other) {
-      const next = await this.store.snapshot(other.uri, true);
-      const count = changes(next).length;
-      if (count) return this.editors.open(next, direction > 0 ? 0 : count - 1);
+    if (!this.tree.rows.size) await this.render();
+    const pending = this.tree.pendingOrder();
+    const review = activeReview();
+    const editor = v.window.activeTextEditor;
+    const inline = editor?.document.uri.scheme === inlineScheme;
+    const uri = review ?? (editor ? currentFile(editor.document.uri) : undefined);
+    const from = uri ? pending.findIndex((r) => key(r.uri) === key(uri)) : -1;
+    const openAt = async (s: Snapshot, index: number, parts: Block[]) => {
+      if (review) await this.editors.open(s, index);
+      else if (inline) {
+        if (uri && key(uri) === key(s.uri)) this.inline.advance(s.uri, index);
+        else await this.inline.open(s, index);
+      } else {
+        const part = parts[index];
+        const pos = s.current === null ? part.oldStart : part.newStart;
+        const line = Math.min(pos, plain(s.current ?? s.base).split('\n').length - 1);
+        if (
+          editor &&
+          editor.document.uri.fsPath === key(s.uri) &&
+          editor.document.uri.scheme === 'file' &&
+          s.current !== null
+        ) {
+          editor.selection = new v.Selection(line, 0, line, 0);
+          editor.revealRange(editor.selection, v.TextEditorRevealType.InCenterIfOutsideViewport);
+        } else await this.editors.source(s.uri, line);
+      }
+      this.notice(basename(key(s.uri)) + ' · 第 ' + (index + 1) + ' / ' + parts.length + ' 处');
+    };
+    let wrap: (() => Promise<void>) | undefined;
+    if (!byFile && uri && from >= 0 && editor) {
+      const focus = this.inline.target();
+      const t = arg && 'uri' in arg ? arg : undefined;
+      let current: Snapshot | undefined;
+      let parts: Block[] = [];
+      try {
+        current = await this.store.snapshot(uri, true);
+        parts = changes(current);
+      } catch {
+        /* Skip unsupported documents. */
+      }
+      if (current && parts.length) {
+        const s = current;
+        assertFresh(s, t?.stamp ?? focus?.stamp);
+        const side = focus ? undefined : cursorSide(s);
+        const stops = focus?.stops ?? parts.map((b) => ({ line: side!.first(b), count: side!.count(b) }));
+        const index = adjacent(stops, focus?.cursor ?? side!.line, direction, t?.index);
+        if (index !== undefined) return openAt(s, index, parts);
+        wrap = () => openAt(s, direction === 1 ? 0 : parts.length - 1, parts);
+      }
     }
-    if (candidates.length) return this.editors.open(s, candidates[0].index);
-    this.notice('暂无下一处待审改动。');
+    for (const other of surrounding(pending, from, direction)) {
+      let next: Snapshot, parts: Block[];
+      try {
+        next = await this.store.snapshot(other.uri, true);
+        parts = changes(next);
+      } catch {
+        continue;
+      }
+      if (parts.length) return openAt(next, direction === 1 ? 0 : parts.length - 1, parts);
+    }
+    if (wrap) return wrap();
+    this.notice(byFile ? '没有其他待审文件。' : '没有可跳转的待审改动。');
   }
 
   private async decide(arg: Argument, accept: boolean, whole: boolean) {
@@ -690,7 +784,7 @@ class Workbench {
         ? '将移除整个新增文件。请先确认当前系统支持回收站。'
         : deleted
           ? '将从审查基准恢复此文件。已有同名文件时会停止。'
-          : '将恢复所有待审代码块。本轮已确认的内容会保留，文本编辑可用 Ctrl+Z 撤销。';
+          : '将先备份，再仅恢复本文件的待审代码块。本轮已确认的内容会保留，文本编辑可用 Ctrl+Z 撤销。';
       const choice = await v.window.showWarningMessage(
         label + ' · ' + v.workspace.asRelativePath(uri, true),
         { modal: true, detail },
@@ -699,6 +793,11 @@ class Workbench {
       if (choice !== label) return false;
     }
 
+    if (!block || newFile || deleted) {
+      const fresh = await this.store.snapshot(uri, true);
+      assertFresh(fresh, s.stamp);
+      await this.history.backupFile(fresh);
+    }
     if (newFile || deleted) {
       const now = await this.store.snapshot(uri, true);
       assertFresh(now, s.stamp);

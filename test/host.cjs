@@ -50,6 +50,24 @@ exports.run = async function () {
     await until(() => text(editor.document).startsWith('A'), 'external file load');
     await until(async () => (await lenses(file)).length === 2, 'two external hunks');
     log('PASS external edit auto refresh / two CodeLens actions');
+    assert.equal((await lenses(file, 'next')).length, 2);
+    editor.selection = new v.Selection(0, 0, 0, 0);
+    assert.notEqual(await cmd('next'), false);
+    await until(() => v.window.activeTextEditor.selection.active.line === 3, 'second change in source');
+    assert.ok(v.window.tabGroups.activeTabGroup.activeTab.input instanceof v.TabInputText);
+    await cmd('prev');
+    await until(() => v.window.activeTextEditor.selection.active.line === 0, 'first change in source');
+    await runLens((await lenses(file, 'next'))[1]);
+    assert.equal(
+      v.window.activeTextEditor.selection.active.line,
+      0,
+      'lens index should wrap independently of cursor'
+    );
+    assert.equal(await cmd('acceptFile'), true);
+    assert.deepEqual((await cmd('show')).groups, {});
+    assert.equal(await cmd('rejectAll'), 0, 'already accepted files must not be rejected');
+    assert.equal(await cmd('undo'), 1);
+    log('PASS source navigation stays in the source editor, whole-file approval works without a diff');
     await cmd('open', file);
     const tab = await until(() => {
       const input = v.window.tabGroups.activeTabGroup.activeTab?.input;
@@ -140,6 +158,33 @@ exports.run = async function () {
     };
     assert.equal((await openSource(file, 1)).uri.scheme, 'file');
     assert.equal(text(await openSource(created, 2)), 'new\n\nlast');
+    await cmd('nextFile');
+    await until(
+      () => v.window.activeTextEditor?.document.uri.fsPath === other.fsPath,
+      'direct next file in display order'
+    );
+    assert.ok(v.window.tabGroups.activeTabGroup.activeTab.input instanceof v.TabInputText);
+    await cmd('prevFile');
+    await until(
+      () => v.window.activeTextEditor?.document.uri.fsPath === created.fsPath,
+      'direct previous file'
+    );
+    await cmd('next');
+    await until(
+      () => v.window.activeTextEditor?.document.uri.fsPath === other.fsPath,
+      'cross file at last hunk'
+    );
+    await cmd('next');
+    await until(
+      () => v.window.activeTextEditor?.document.uri.query === 'deleted',
+      'navigate to a deleted file'
+    );
+    await cmd('prev');
+    await until(
+      () => v.window.activeTextEditor?.document.uri.fsPath === other.fsPath,
+      'back from deleted file'
+    );
+    log('PASS file navigation skips reviewed files and opens deleted sources read-only');
     const old = await openSource(removed);
     assert.equal(old.uri.query, 'deleted');
     assert.equal(text(old), 'deleted line\n');
