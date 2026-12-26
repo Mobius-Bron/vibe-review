@@ -93,6 +93,7 @@ export function label(block: Block) {
 export interface Anchor {
   id: string;
   text: Content;
+  accepted?: boolean;
 }
 interface Undo {
   key: string;
@@ -102,7 +103,10 @@ interface Undo {
 
 export class Session {
   readonly anchors = new Map<string, Anchor>();
-  private history: Undo[] = [];
+  private history: Undo[][] = [];
+  get canUndo() {
+    return this.history.length > 0;
+  }
   started = false;
 
   reset() {
@@ -120,22 +124,48 @@ export class Session {
 
   forget(key: string) {
     this.anchors.delete(key);
-    this.history = this.history.filter((x) => x.key !== key);
+    this.history = this.history
+      .map((group) => group.filter((x) => x.key !== key))
+      .filter((group) => group.length);
   }
 
   accept(key: string, next: Anchor) {
-    this.checkSize(new Map(this.anchors).set(key, next));
-    this.history.push({ key, previous: this.anchors.get(key), next });
-    if (this.history.length > 30) this.history.shift();
-    this.anchors.set(key, next);
+    this.acceptMany(new Map([[key, next]]));
+  }
+
+  acceptMany(items: ReadonlyMap<string, Anchor>) {
+    if (!items.size) return;
+    const merged = new Map(this.anchors);
+    const group: Undo[] = [];
+    for (const [key, item] of items) {
+      const next = { ...item, accepted: true };
+      group.push({ key, previous: this.anchors.get(key), next });
+      merged.set(key, next);
+    }
+    this.checkSize(merged);
+    for (const { key, next } of group) this.anchors.set(key, next);
+    this.history.push(group);
+    // Large batches must not multiply the snapshot memory limit by 30.
+    let chars = 0;
+    for (let i = this.history.length - 1; i >= 0; i--) {
+      for (const entry of this.history[i]) chars += entry.previous?.text?.length ?? 0;
+      if (chars > 16 * 1024 * 1024 || this.history.length - i > 30) {
+        this.history.splice(0, i + 1);
+        break;
+      }
+    }
   }
 
   undo() {
-    const last = this.history.pop();
-    if (!last || this.anchors.get(last.key) !== last.next) return;
-    if (last.previous) this.anchors.set(last.key, last.previous);
-    else this.anchors.delete(last.key);
-    return last.key;
+    const group = this.history.pop() ?? [];
+    const restored: string[] = [];
+    for (const { key, previous, next } of group) {
+      if (this.anchors.get(key) !== next) continue;
+      if (previous) this.anchors.set(key, previous);
+      else this.anchors.delete(key);
+      restored.push(key);
+    }
+    return restored;
   }
 
   private checkSize(items: Map<string, Anchor>) {

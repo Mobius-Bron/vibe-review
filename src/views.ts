@@ -141,6 +141,7 @@ export class ReviewTree implements v.TreeDataProvider<ReviewNode> {
         v.TreeItemCollapsibleState.Expanded
       );
       item.id = 'group:' + node.category;
+      if (node.pending) item.contextValue = 'pendingGroup';
       item.description = countLabel(node.files);
       item.iconPath = new v.ThemeIcon(node.icon, new v.ThemeColor(node.color));
       item.tooltip =

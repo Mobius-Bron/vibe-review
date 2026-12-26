@@ -312,7 +312,7 @@ export class Store {
         const s = await this.snapshot(row.uri);
         row.missing = s.current === null;
         if (!same(s.base, s.current)) row.state = 'pending';
-        else if (row.anchorOnly) rows.delete(file);
+        else if (row.anchorOnly || this.session.anchors.get(file)?.accepted) rows.delete(file);
         else if (this.session.anchors.has(file) || (s.dirty && !same(s.disk, s.current)))
           row.state = 'reviewed';
         else if (this.repo(row.uri).state.indexChanges.some((c) => key(c.uri) === file)) row.state = 'staged';
@@ -329,6 +329,72 @@ export class Store {
     this.invalidate();
   }
 
+  // Only compare the selected revisions. Never write files or stage anything here.
+  async acceptBatch(rows: FileRow[], expected: ReadonlyMap<string, string> = new Map()) {
+    const selected = rows.filter((row) => row.state === 'pending');
+    if (selected.length > 500) throw new Error('本次超过 500 个文件，请按分组或路径分批确认。');
+    const candidates = new Map<
+      string,
+      { uri: v.Uri; version?: number; disk: string; anchor: Anchor; previous?: Anchor }
+    >();
+    const repos = new Map<Repository, string[]>();
+    const skipped = new Set<string>();
+    let chars = 0;
+    await inBatches(selected, async (row) => {
+      const file = key(row.uri);
+      try {
+        const s = await this.snapshot(row.uri);
+        assertFresh(s, expected.get(file));
+        if (same(s.base, s.current)) return;
+        chars += s.current?.length ?? 0;
+        if (chars > 16 * 1024 * 1024) return;
+        const repo = this.repo(row.uri);
+        if (!repos.has(repo)) repos.set(repo, []);
+        repos.get(repo)!.push(file);
+        candidates.set(file, {
+          uri: row.uri,
+          version: s.version,
+          disk: token(s.disk),
+          anchor: { id: s.id, text: s.current },
+          previous: this.session.anchors.get(file),
+        });
+      } catch {
+        skipped.add(file);
+      }
+    });
+    if (chars > 16 * 1024 * 1024) throw new Error('本次内容超过 16M 字符，未确认任何文件。');
+    for (const [repo, files] of repos) {
+      const ids = await this.git(repo).indexIds(files);
+      await inBatches(
+        files.map((file, i) => ({ file, id: ids[i] })),
+        async ({ file, id }) => {
+          const candidate = candidates.get(file)!;
+          try {
+            if (
+              candidate.anchor.id !== id ||
+              candidate.disk !== token(await readDisk(repo.rootUri.fsPath, file))
+            )
+              skipped.add(file);
+          } catch {
+            skipped.add(file);
+          }
+        }
+      );
+    }
+    const accepted = new Map<string, Anchor>();
+    for (const [file, c] of candidates) {
+      if (
+        docFor(c.uri)?.version !== c.version ||
+        this.session.anchors.get(file) !== c.previous ||
+        !this.api.getRepository(c.uri)
+      )
+        skipped.add(file);
+      if (!skipped.has(file)) accepted.set(file, c.anchor);
+    }
+    this.session.acceptMany(accepted);
+    return { accepted: accepted.size, skipped: skipped.size };
+  }
+
   async start() {
     await this.refresh();
     const files = [...this.rawRows().values()].filter((x) => x.state === 'pending' || x.state === 'reviewed');
@@ -341,7 +407,9 @@ export class Store {
         const s = await this.snapshot(row.uri, true);
         assertFresh(s);
         size += s.current?.length ?? 0;
-        if (size <= 16 * 1024 * 1024) snapshots.set(key(row.uri), { id: s.id, text: s.current });
+        const file = key(row.uri);
+        const accepted = !!this.session.anchors.get(file)?.accepted && same(s.base, s.current);
+        if (size <= 16 * 1024 * 1024) snapshots.set(file, { id: s.id, text: s.current, accepted });
       } catch (e) {
         if (e instanceof Error && e.message.includes('被 Git 忽略')) return;
         skipped.push(v.workspace.asRelativePath(row.uri));

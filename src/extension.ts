@@ -9,6 +9,7 @@ import {
   key,
   Store,
   type GitExtension,
+  type FileRow,
   type Repository,
   type Snapshot,
 } from './store';
@@ -197,6 +198,12 @@ class Workbench {
           /* The list is already open. */
         }
       }
+      // Git may have replaced the rows while the Explorer was revealing the active file.
+      for (let retry = 0; retry < 3; retry++) {
+        const rows = this.tree.rows;
+        await this.countFiles();
+        if (rows === this.tree.rows) break;
+      }
       const groups = (await this.tree.getChildren()).filter((n) => n.kind === 'group');
       return {
         visible: this.explorer.visible,
@@ -225,16 +232,19 @@ class Workbench {
       await this.render();
     });
     command('start', () => this.start(), true);
+    command('acceptAll', (arg) => this.acceptAll(arg), true);
+    command('acceptGroup', (arg) => this.acceptAll(arg, true), true);
     command(
       'undo',
       async () => {
-        const file = this.store.session.undo();
-        if (!file) {
+        const files = this.store.session.undo();
+        if (!files.length) {
           this.notice('没有可撤销的确认。打回的文本可用 Ctrl+Z 撤销。');
           return;
         }
         await this.render();
-        this.notice('已撤销确认 · ' + basename(file));
+        this.notice('已撤销确认 · ' + (files.length === 1 ? basename(files[0]) : files.length + ' 个文件'));
+        return files.length;
       },
       true
     );
@@ -272,7 +282,7 @@ class Workbench {
 
   // A document can reload from disk before vscode.git has installed its file watchers.
   private afterDiskChange(uri: v.Uri) {
-    if (uri.scheme !== 'file' || !v.workspace.getConfiguration('git', uri).get('autorefresh', true)) return;
+    if (uri.scheme !== 'file' || !v.workspace.getConfiguration('git').get('autorefresh', true)) return;
     const repo = this.store.api.getRepository(uri);
     if (!repo) return;
     clearTimeout(this.reloadTimers.get(repo));
@@ -329,6 +339,46 @@ class Workbench {
     if (active && v.workspace.getConfiguration('vibeReview').get('showStatusBar', true)) this.status.show();
     else this.status.hide();
     void v.commands.executeCommand('setContext', 'vibeReview.hasRepo', active);
+    void v.commands.executeCommand('setContext', 'vibeReview.hasPending', total > 0);
+    void v.commands.executeCommand('setContext', 'vibeReview.canUndo', this.store.session.canUndo);
+  }
+
+  private async acceptAll(arg: Argument, group = false) {
+    const subset =
+      arg && typeof arg === 'object' && 'files' in arg
+        ? (arg as { files: FileRow[]; expected?: Map<string, string> })
+        : undefined;
+    if (group && !subset) throw new Error('请在文件分组标题上选择确认。');
+    if (!this.tree.rows.size && !subset) await this.render();
+    const allowed = subset ? new Set(subset.files.map((row) => key(row.uri))) : undefined;
+    const rows = [...this.tree.rows.values()].filter(
+      (row) => row.state === 'pending' && (!allowed || allowed.has(key(row.uri)))
+    );
+    if (!rows.length) {
+      this.notice('没有待确认的改动。');
+      return { accepted: 0, skipped: 0 };
+    }
+    const result = await v.window.withProgress(
+      {
+        location: v.ProgressLocation.Window,
+        title: '正在确认 ' + rows.length + ' 个文件',
+      },
+      () => this.store.acceptBatch(rows, subset?.expected)
+    );
+    await this.render();
+    if (result.skipped) {
+      void v.window.showWarningMessage(
+        '已确认 ' +
+          result.accepted +
+          ' 个文件，另有 ' +
+          result.skipped +
+          ' 个文件已变化或无法读取，仍保留在列表中。'
+      );
+    } else
+      this.notice(
+        result.accepted ? '已确认 ' + result.accepted + ' 个文件 · 可撤销本次确认' : '没有待确认的文本改动。'
+      );
+    return result;
   }
 
   private async start() {

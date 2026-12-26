@@ -22,6 +22,8 @@ let files = [],
   selected = 0,
   stamp = '',
   onlyPending = false;
+let batchIds = [],
+  batchBusy = false;
 let previousPath = '',
   previousStamp = '';
 const stats = new Map(),
@@ -73,6 +75,17 @@ function updateBadge(id) {
   place.replaceChildren(stat ? delta(stat) : make('span', 'muted', stat === null ? '未统计' : '…'));
 }
 
+function batchButtons() {
+  const button = byId('acceptAll');
+  const filtered = !!ui.query.value.trim();
+  button.disabled = batchBusy || !batchIds.length;
+  button.textContent = batchBusy
+    ? '正在处理…'
+    : (filtered ? '确认匹配项' : '一键确认全部') + ' (' + batchIds.length + ')';
+  button.title = filtered ? '仅确认当前搜索结果中的待审文件' : '确认全部待审的新增、修改和删除，不暂存或提交';
+  byId('undo').disabled = batchBusy;
+}
+
 function select(id) {
   const file = files[id];
   if (!file) return;
@@ -94,6 +107,8 @@ function renderList() {
   const list = files.filter(
     (f) => (!onlyPending || f.state === 'pending') && f.path.toLowerCase().includes(input)
   );
+  batchIds = list.filter((f) => f.state === 'pending').map((f) => f.id);
+  batchButtons();
   byId('all').setAttribute('aria-pressed', String(!onlyPending));
   byId('pending').setAttribute('aria-pressed', String(onlyPending));
   const fragment = document.createDocumentFragment();
@@ -132,10 +147,7 @@ function renderList() {
       fragment.append(el);
     }
   }
-  if (!list.length)
-    fragment.append(
-      make('p', 'empty', input ? '没有匹配的文件' : onlyPending ? '暂无待审文件' : '没有改动文件')
-    );
+  if (!list.length) fragment.append(make('p', 'empty', input ? '没有匹配的文件' : '暂无待审文件'));
   ui.files.replaceChildren(fragment);
   ui.files.scrollTop = oldScroll;
   if (!list.some((f) => f.id === selected)) {
@@ -146,13 +158,7 @@ function renderList() {
       previousPath = '';
       previousStamp = '';
       ui.header.replaceChildren();
-      ui.diff.replaceChildren(
-        make(
-          'p',
-          'empty',
-          input ? '换个文件名或路径试试。' : onlyPending ? '待审改动已处理完。' : '工作区暂无改动。'
-        )
-      );
+      ui.diff.replaceChildren(make('p', 'empty', input ? '换个文件名或路径试试。' : '暂无待审改动。'));
     }
   }
 }
@@ -255,6 +261,18 @@ function display(data) {
 }
 
 byId('refresh').onclick = () => post('refresh');
+byId('acceptAll').onclick = () => {
+  if (batchBusy || !batchIds.length) return;
+  batchBusy = true;
+  batchButtons();
+  post('acceptAll', { ids: batchIds });
+};
+byId('undo').onclick = () => {
+  if (batchBusy) return;
+  batchBusy = true;
+  batchButtons();
+  post('undo');
+};
 byId('all').onclick = () => {
   onlyPending = false;
   renderList();
@@ -276,12 +294,18 @@ ui.files.addEventListener('keydown', (event) => {
   }
 });
 window.addEventListener('message', ({ data }) => {
+  if (data.kind === 'batchEnd') {
+    batchBusy = false;
+    batchButtons();
+    return;
+  }
   if (data.kind === 'files') {
     version = data.version;
     files = data.files;
     categories = data.categories;
     selected = data.selected;
     stats.clear();
+    byId('undo').hidden = !data.canUndo;
     byId('scope').textContent = data.round ? '本轮' : '';
     if (files[selected]?.path !== previousPath && files[selected]) loading();
     renderList();

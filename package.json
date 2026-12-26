@@ -1,7 +1,7 @@
 {
   "name": "vibe-review",
   "displayName": "Vibe Review · 改动审查",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "在 VS Code 中审查 AI、外部工具和手写的文件改动。逐块确认或打回，保留每轮开始前的工作。",
   "publisher": "vscodetool",
   "private": true,
@@ -36,6 +36,18 @@
   },
   "contributes": {
     "commands": [
+      {
+        "command": "vibeReview.acceptAll",
+        "title": "一键确认全部待审改动",
+        "category": "Vibe Review",
+        "icon": "$(check-all)"
+      },
+      {
+        "command": "vibeReview.acceptGroup",
+        "title": "确认本组全部待审改动",
+        "category": "Vibe Review",
+        "icon": "$(check-all)"
+      },
       {
         "command": "vibeReview.overview",
         "title": "改动总览",
@@ -190,7 +202,18 @@
       }
     ],
     "menus": {
+      "commandPalette": [
+        {
+          "command": "vibeReview.acceptGroup",
+          "when": "false"
+        }
+      ],
       "view/title": [
+        {
+          "command": "vibeReview.acceptAll",
+          "when": "(view == vibeReview.files || view == vibeReview.explorer) && vibeReview.hasPending",
+          "group": "navigation@0"
+        },
         {
           "command": "vibeReview.overview",
           "when": "(view == vibeReview.files || view == vibeReview.explorer) && vibeReview.hasRepo",
@@ -203,8 +226,13 @@
         },
         {
           "command": "vibeReview.undo",
-          "when": "(view == vibeReview.files || view == vibeReview.explorer) && vibeReview.hasRepo",
+          "when": "(view == vibeReview.files || view == vibeReview.explorer) && vibeReview.canUndo && vibeReview.hasPending",
           "group": "review@1"
+        },
+        {
+          "command": "vibeReview.undo",
+          "when": "(view == vibeReview.files || view == vibeReview.explorer) && vibeReview.canUndo && !vibeReview.hasPending",
+          "group": "navigation@0"
         },
         {
           "command": "vibeReview.refresh",
@@ -233,6 +261,11 @@
         }
       ],
       "view/item/context": [
+        {
+          "command": "vibeReview.acceptGroup",
+          "when": "(view == vibeReview.files || view == vibeReview.explorer) && viewItem == pendingGroup",
+          "group": "inline@1"
+        },
         {
           "command": "vibeReview.open",
           "when": "view == vibeReview.explorer && viewItem == sourceFile",

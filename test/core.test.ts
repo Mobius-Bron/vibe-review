@@ -172,15 +172,54 @@ test('undo confirmation only touches this session, preserving round anchors', ()
   session.start(new Map([['first', a]]));
   session.accept('first', { id: a.id, text: 'accepted' });
   session.accept('second', { id: 'none', text: null });
-  assert.equal(session.undo(), 'second');
+  assert.deepEqual(session.undo(), ['second']);
   assert.equal(session.anchors.has('second'), false);
-  assert.equal(session.undo(), 'first');
+  assert.deepEqual(session.undo(), ['first']);
   assert.equal(session.anchors.get('first'), a);
   session.accept('first', { id: 'old', text: 'x' });
   session.forget('first');
-  assert.equal(session.undo(), undefined);
+  assert.deepEqual(session.undo(), []);
   session.reset();
   assert.ok(!session.started);
+});
+
+test('a batch is one reversible change and keeps earlier partial decisions', () => {
+  const session = new Session();
+  const before = { id: 'old', text: 'saved' };
+  session.start(new Map([['file', before]]));
+  session.accept('file', { id: 'old', text: 'part' });
+  session.acceptMany(
+    new Map([
+      ['file', { id: 'old', text: 'complete' }],
+      ['new', { id: 'missing', text: 'new' }],
+      ['gone', { id: 'deleted', text: null }],
+    ])
+  );
+  assert.equal(session.anchors.get('gone')?.accepted, true);
+  assert.equal(session.anchors.get('new')?.accepted, true);
+  session.acceptMany(new Map());
+  assert.deepEqual(session.undo(), ['file', 'new', 'gone']);
+  assert.equal(session.anchors.size, 1);
+  assert.equal(session.anchors.get('file')?.text, 'part');
+  assert.deepEqual(session.undo(), ['file']);
+  assert.equal(session.anchors.get('file'), before);
+  assert.equal(session.canUndo, false);
+});
+
+test('invalidating one staged path preserves the rest of a batch undo; oversized batches are atomic', () => {
+  const session = new Session();
+  const item = { id: 'a', text: 'text' };
+  session.acceptMany(
+    new Map([
+      ['a', item],
+      ['b', item],
+    ])
+  );
+  session.forget('b');
+  assert.throws(() => session.acceptMany(new Map(Array.from({ length: 501 }, (_, i) => [String(i), item]))));
+  assert.equal(session.anchors.size, 1);
+  assert.deepEqual(session.undo(), ['a']);
+  assert.equal(session.anchors.size, 0);
 });
 
 test('binary, non-UTF-8, oversize, LFS and external paths are refused', () => {

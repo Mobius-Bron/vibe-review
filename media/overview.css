@@ -68,6 +68,21 @@ button {
 button:hover {
   background: var(--muted);
 }
+button[hidden] {
+  display: none;
+}
+button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.toolbar {
+  flex-wrap: wrap;
+  gap: 6px;
+  max-width: 100%;
+}
+.toolbar button {
+  font-size: 12px;
+}
 button:focus-visible,
 input:focus-visible {
   outline: 1px solid var(--vscode-focusBorder);

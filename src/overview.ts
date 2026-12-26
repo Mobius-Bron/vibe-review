@@ -2,7 +2,7 @@ import * as v from 'vscode';
 import * as path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { blocks } from './review';
-import { readDisk } from './git';
+import { readDisk, token } from './git';
 import { categories, changeKind } from './groups';
 import { chunks, totals, type Totals } from './presentation';
 import { key, changes, type FileRow, type Store } from './store';
@@ -15,6 +15,7 @@ interface Request {
   index?: number;
   stamp?: string;
   line?: number;
+  ids?: number[];
 }
 
 function page(webview: v.Webview, media: v.Uri) {
@@ -41,6 +42,8 @@ function page(webview: v.Webview, media: v.Uri) {
   </div>
   <div class="toolbar">
     <div id="summary" aria-live="polite"></div>
+    <button id="acceptAll" class="primary" disabled>一键确认全部</button>
+    <button id="undo" class="secondary" hidden>撤销确认</button>
     <button id="refresh" title="刷新 Git 文件状态" aria-label="刷新">
       <svg width="15" height="15" viewBox="0 0 16 16" stroke="currentColor" fill="none" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 6A5.7 5.7 0 1 0 13 11M13.5 2v4h-4"/></svg>
     </button>
@@ -145,6 +148,25 @@ export class Overview implements v.Disposable {
       return;
     }
     if (msg.action === 'refresh') return v.commands.executeCommand('vibeReview.refresh');
+    if (msg.action === 'acceptAll' || msg.action === 'undo') {
+      try {
+        if (msg.version !== this.version) return;
+        if (msg.action === 'undo') return await v.commands.executeCommand('vibeReview.undo');
+        if (!Array.isArray(msg.ids) || !msg.ids.length) return;
+        const ids = new Set(msg.ids);
+        const files = this.rows.filter((row, i) => ids.has(i) && row.state === 'pending');
+        const expected = new Map<string, string>();
+        for (const row of files) {
+          const file = key(row.uri);
+          const stamp = file === this.selected ? this.currentStamp : this.stats.get(file)?.stamp;
+          if (stamp) expected.set(file, stamp);
+        }
+        if (files.length) await v.commands.executeCommand('vibeReview.acceptAll', { files, expected });
+      } finally {
+        this.send({ kind: 'batchEnd' });
+      }
+      return;
+    }
     if (msg.version !== this.version || !Number.isInteger(msg.id)) return;
     const row = this.rows[msg.id!];
     if (!row) return;
@@ -208,7 +230,15 @@ export class Overview implements v.Disposable {
       this.rows.findIndex((row) => key(row.uri) === this.selected)
     );
     this.selected = this.rows.length ? key(this.rows[selected].uri) : undefined;
-    this.send({ kind: 'files', version, files, categories, selected, round: this.store.session.started });
+    this.send({
+      kind: 'files',
+      version,
+      files,
+      categories,
+      selected,
+      round: this.store.session.started,
+      canUndo: this.store.session.canUndo,
+    });
     if (this.rows.length) {
       void this.detail(selected, version);
       void this.scan(version);
@@ -227,7 +257,10 @@ export class Overview implements v.Disposable {
             if (row.fresh && !row.dirty && !row.staged && !this.store.session.anchors.has(key(row.uri))) {
               const root = this.store.repo(row.uri).rootUri.fsPath;
               const disk = await readDisk(root, key(row.uri));
-              return { id, value: totals(blocks(null, disk)) };
+              const value = totals(blocks(null, disk));
+              if (version === this.version)
+                this.stats.set(key(row.uri), { stamp: token('missing', null, disk, disk), value });
+              return { id, value };
             }
             const s = await this.store.snapshot(row.uri);
             const file = key(row.uri),
@@ -236,6 +269,7 @@ export class Overview implements v.Disposable {
             if (version === this.version) this.stats.set(file, { stamp: s.stamp, value });
             return { id, value };
           } catch {
+            if (version === this.version) this.stats.delete(key(row.uri));
             return { id, value: null };
           }
         })

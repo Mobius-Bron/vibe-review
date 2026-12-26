@@ -69,6 +69,11 @@ exports.run = async function () {
     const accept = (await lenses(file))[0];
     const oldReject = (await lenses(file, 'reject'))[1];
     assert.equal(await runLens(accept), true);
+    assert.deepEqual(
+      (await cmd('show')).groups,
+      { modified: 1 },
+      'a file with an undecided hunk must remain'
+    );
     await until(() => text(left) === 'A\nb\nc\nd\ne\n', 'accepted block updated left pane');
     assert.equal((await lenses(file)).length, 1);
     assert.equal(await runLens(oldReject), false);
@@ -160,10 +165,39 @@ exports.run = async function () {
       'overview after undo'
     );
     log('PASS VS Code overview rendered / pending count 3 -> 2 -> 3');
+    const filtered = {
+      files: [{ uri: created }, { uri: other }],
+      expected: new Map([[other.fsPath, 'out-of-date']]),
+    };
+    assert.deepEqual(await cmd('acceptAll', filtered), { accepted: 1, skipped: 1 });
+    assert.deepEqual((await cmd('show')).groups, { modified: 2, deleted: 1 });
+    assert.equal(await cmd('undo'), 1);
+    log('PASS filtered batch respects selection and skips a stale revision');
+    assert.deepEqual(await cmd('acceptAll'), { accepted: 3, skipped: 0 });
+    await until(
+      () => v.window.tabGroups.activeTabGroup.activeTab?.label === '改动总览 · 0 待审',
+      'empty overview after batch'
+    );
+    assert.deepEqual(
+      (await cmd('show')).groups,
+      { modified: 1 },
+      'only the pre-round baseline is still listed'
+    );
+    assert.equal(fs.readFileSync(other.fsPath, 'utf8'), 'new text\n');
+    assert.equal(fs.readFileSync(created.fsPath, 'utf8'), 'new\r\n\r\nlast');
+    assert.equal(fs.existsSync(removed.fsPath), false);
+    assert.equal(git('write-tree'), originalIndex);
+    assert.equal(await cmd('undo'), 3);
+    await checkSidebar({ added: 1, modified: 2, deleted: 1 });
+    log('PASS batch of three / overview cleared / one undo / disk and index unchanged');
+    assert.deepEqual(await cmd('acceptGroup', { files: [{ uri: created }] }), { accepted: 1, skipped: 0 });
+    assert.deepEqual((await cmd('show')).groups, { modified: 2, deleted: 1 });
+    assert.equal(await cmd('undo'), 1);
     await cmd('open', created);
     await until(async () => (await lenses(created)).length === 1, 'new file');
     assert.equal((await openSource(created)).uri.scheme, 'file');
     assert.equal(await cmd('acceptFile', created), true);
+    assert.deepEqual((await cmd('show')).groups, { modified: 2, deleted: 1 });
     await cmd('open', removed);
     const empty = await until(() => {
       const tab = v.window.tabGroups.activeTabGroup.activeTab?.input;
@@ -171,6 +205,7 @@ exports.run = async function () {
     }, 'deletion diff');
     assert.equal((await lenses(empty, 'reject')).length, 1);
     assert.equal(await cmd('acceptFile', removed), true);
+    assert.deepEqual((await cmd('show')).groups, { modified: 2 });
     assert.equal(fs.existsSync(removed.fsPath), false);
     await cmd('compare', file);
     const full = v.window.tabGroups.activeTabGroup.activeTab.input;
@@ -180,6 +215,37 @@ exports.run = async function () {
     assert.equal(git('write-tree'), originalIndex);
     log('PASS untracked / deletion / read-only HEAD / no Git writes');
     await cmd('reset');
+    await cmd('refresh');
+    const binary = path.join(cwd, 'binary.dat');
+    fs.writeFileSync(binary, Buffer.from([0, 1, 2]));
+    await cmd('refresh');
+    assert.deepEqual(await cmd('acceptAll'), { accepted: 4, skipped: 1 });
+    assert.deepEqual((await cmd('show')).groups, { added: 1 });
+    assert.equal(await cmd('undo'), 4);
+    assert.deepEqual(fs.readFileSync(binary), Buffer.from([0, 1, 2]));
+    fs.unlinkSync(binary);
+    await cmd('refresh');
+    log('PASS unsupported binary file remains visible and unchanged');
+    assert.deepEqual(await cmd('acceptAll'), { accepted: 4, skipped: 0 });
+    await cmd('refresh');
+    assert.deepEqual((await cmd('show')).groups, {});
+    const again = await show(other);
+    await again.edit((e) => e.insert(new v.Position(1, 0), 'another\n'));
+    await cmd('refresh');
+    assert.deepEqual((await cmd('show')).groups, { modified: 1 });
+    const next = await lenses(other, 'reject');
+    assert.equal(next.length, 1);
+    assert.equal(next[0].range.start.line, 1);
+    assert.deepEqual(await cmd('acceptAll'), { accepted: 1, skipped: 0 });
+    assert.ok(again.document.isDirty);
+    assert.equal(fs.readFileSync(other.fsPath, 'utf8'), 'new text\n');
+    assert.deepEqual((await cmd('show')).groups, {});
+    assert.equal(await cmd('undo'), 1);
+    assert.equal(await runLens((await lenses(other, 'reject'))[0]), true);
+    assert.equal(text(again.document), 'new text\n');
+    await again.document.save();
+    await cmd('reset');
+    log('PASS empty sidebar / later changes reappear alone / unsaved buffer / batch undo');
     git('add', '--', 'example.txt');
     await cmd('refresh');
     const staged = git('write-tree');
