@@ -1,0 +1,370 @@
+import * as v from 'vscode';
+import { Git, readDisk, token, changed, tooLarge, type LineCounts } from './git';
+import { fileCounts } from './presentation';
+import { Session, type Anchor, type Content, same, withStyle, plain, blocks } from './review';
+
+// Only the public portion of vscode.git API v1 used here.
+interface Change {
+  readonly uri: v.Uri;
+  readonly status: number;
+}
+const enum GitStatus {
+  AddedToIndex = 1,
+  DeletedFromIndex = 2,
+  Deleted = 6,
+  Untracked = 7,
+}
+export interface Repository {
+  rootUri: v.Uri;
+  state: {
+    workingTreeChanges: readonly Change[];
+    untrackedChanges?: readonly Change[];
+    indexChanges: readonly Change[];
+    mergeChanges: readonly Change[];
+    onDidChange: v.Event<void>;
+    HEAD?: { commit?: string };
+  };
+  status(): Promise<void>;
+}
+export interface GitAPI {
+  git: { path: string };
+  repositories: Repository[];
+  onDidOpenRepository: v.Event<Repository>;
+  onDidCloseRepository: v.Event<Repository>;
+  getRepository(uri: v.Uri): Repository | null;
+}
+export interface GitExtension {
+  getAPI(version: 1): GitAPI;
+}
+
+export interface FileRow {
+  kind: 'file';
+  uri: v.Uri;
+  state: 'pending' | 'staged' | 'reviewed' | 'conflict';
+  dirty: boolean;
+  fresh: boolean;
+  missing?: boolean;
+  staged?: boolean;
+  anchorOnly?: boolean;
+  stats?: LineCounts | null;
+}
+
+export function key(uri: v.Uri) {
+  return uri.fsPath;
+}
+export function docFor(uri: v.Uri) {
+  return v.workspace.textDocuments.find(
+    (d) => d.uri.scheme === 'file' && key(d.uri) === key(uri) && !d.isClosed
+  );
+}
+
+export interface Snapshot {
+  uri: v.Uri;
+  id: string;
+  base: Content;
+  current: Content;
+  disk: Content;
+  stamp: string;
+  version?: number;
+  dirty: boolean;
+  root: string;
+}
+export function assertFresh(snapshot: Snapshot, expected?: string) {
+  const doc = docFor(snapshot.uri);
+  if ((expected && expected !== snapshot.stamp) || snapshot.version !== doc?.version)
+    throw new Error(changed);
+}
+
+export class Store {
+  readonly session = new Session();
+  private cache = new Map<string, Promise<Anchor>>();
+  private savedCounts = new Map<string, LineCounts | null>();
+  private checkAnchors = false;
+  constructor(readonly api: GitAPI) {}
+
+  invalidate() {
+    this.cache.clear();
+    this.savedCounts = new Map();
+    this.checkAnchors = true;
+  }
+
+  private async validateAnchors() {
+    if (!this.checkAnchors) return;
+    this.checkAnchors = false;
+    const groups = new Map<Repository, string[]>();
+    for (const file of this.session.anchors.keys()) {
+      const repo = this.api.getRepository(v.Uri.file(file));
+      if (!repo) {
+        this.session.forget(file);
+        continue;
+      }
+      if (!groups.has(repo)) groups.set(repo, []);
+      groups.get(repo)!.push(file);
+    }
+    for (const [repo, files] of groups) {
+      const seen = files.map((f) => this.session.anchors.get(f));
+      try {
+        const ids = await this.git(repo).indexIds(files);
+        files.forEach((file, i) => {
+          if (ids[i] !== seen[i]?.id && seen[i] === this.session.anchors.get(file)) this.session.forget(file);
+        });
+      } catch {
+        this.checkAnchors = true;
+      }
+    }
+  }
+
+  repo(uri: v.Uri) {
+    if (uri.scheme !== 'file' || !v.workspace.getWorkspaceFolder(uri))
+      throw new Error('请选择工作区中的本地文件。');
+    const repo = this.api.getRepository(uri);
+    if (!repo || repo.rootUri.scheme !== 'file') throw new Error('请在受信任的 Git 仓库中打开该文件。');
+    return repo;
+  }
+
+  private git(repo: Repository) {
+    return new Git(this.api.git.path, repo.rootUri.fsPath);
+  }
+
+  async head(uri: v.Uri) {
+    const repo = this.repo(uri);
+    if (!repo.state.HEAD?.commit) return null;
+    return (await this.git(repo).version(key(uri), true)).text;
+  }
+
+  async deletedText(uri: v.Uri) {
+    const repo = this.repo(uri),
+      file = key(uri);
+    const index = await this.index(repo, uri, true);
+    const anchor = this.session.anchors.get(file);
+    const previous = (anchor?.id === index.id ? anchor.text : null) ?? index.text ?? (await this.head(uri));
+    if (previous === null) throw new Error('找不到此文件删除前的文本。');
+    return plain(previous);
+  }
+
+  // The file list measures the whole change from HEAD. Review actions only move the session baseline.
+  async countFiles(rows: Map<string, FileRow>, cancelled: () => boolean) {
+    const saved = this.savedCounts;
+    const tracked = new Map<Repository, FileRow[]>(),
+      local: FileRow[] = [];
+    for (const row of rows.values()) {
+      const file = key(row.uri);
+      const repo = this.api.getRepository(row.uri);
+      if (!repo || row.state === 'conflict') {
+        row.stats = null;
+        continue;
+      }
+      if (!row.dirty && saved.has(file)) {
+        row.stats = saved.get(file);
+        continue;
+      }
+      if (row.dirty || !repo.state.HEAD?.commit || (row.fresh && !row.staged)) {
+        local.push(row);
+        continue;
+      }
+      if (!tracked.has(repo)) tracked.set(repo, []);
+      tracked.get(repo)!.push(row);
+    }
+    const record = (row: FileRow, value: LineCounts | null) => {
+      row.stats = value;
+      if (!row.dirty && !cancelled()) saved.set(key(row.uri), value);
+    };
+    for (const [repo, batch] of tracked) {
+      if (cancelled()) return;
+      try {
+        const counts = await this.git(repo).numstat(batch.map((r) => key(r.uri)));
+        batch.forEach((row, i) => record(row, counts[i]));
+      } catch {
+        for (const row of batch) row.stats = null;
+      }
+    }
+    await inBatches(local, async (row) => {
+      if (cancelled()) return;
+      try {
+        const doc = docFor(row.uri);
+        const base = row.dirty ? await this.head(row.uri) : null;
+        const current = doc?.isDirty
+          ? doc.getText()
+          : await readDisk(this.repo(row.uri).rootUri.fsPath, key(row.uri));
+        if (current?.includes('\0')) throw new Error('二进制文件');
+        record(row, fileCounts(base, current));
+      } catch {
+        row.stats = null;
+      }
+    });
+  }
+
+  private index(repo: Repository, uri: v.Uri, fresh: boolean) {
+    const file = key(uri);
+    if (!fresh && this.cache.has(file)) return this.cache.get(file)!;
+    const promise = this.git(repo).version(file);
+    if (this.cache.size >= 80) this.cache.delete(this.cache.keys().next().value!);
+    this.cache.set(file, promise);
+    promise.catch(() => {
+      if (this.cache.get(file) === promise) this.cache.delete(file);
+    });
+    return promise;
+  }
+
+  async snapshot(uri: v.Uri, fresh = false): Promise<Snapshot> {
+    const repo = this.repo(uri);
+    const file = key(uri),
+      root = repo.rootUri.fsPath;
+    const cached = this.session.anchors.get(file);
+    const [git, disk] = await Promise.all([
+      !fresh && cached ? cached : this.index(repo, uri, fresh),
+      readDisk(root, file),
+    ]);
+    let anchor = this.session.anchors.get(file);
+    if (!fresh && cached !== anchor) return this.snapshot(uri, true);
+    if (anchor && anchor.id !== git.id) {
+      if (!fresh) return this.snapshot(uri, true);
+      this.session.forget(file);
+      anchor = undefined;
+    }
+    const base = anchor ? anchor.text : git.text;
+    const doc = docFor(uri);
+    let current = disk;
+    if (doc?.isDirty) {
+      const text = doc.getText();
+      if (Buffer.byteLength(text) > 1024 * 1024) throw new Error(tooLarge);
+      if (text.includes('\0')) throw new Error('不支持二进制文件。');
+      current = withStyle(
+        plain(text),
+        text.startsWith('\uFEFF') ? text : (disk?.startsWith('\uFEFF') ? '\uFEFF' : '') + text
+      );
+    } else if (doc && disk !== null && plain(disk) !== plain(doc.getText())) {
+      throw new Error('磁盘与编辑器内容不同，请等待文件重新载入或检查文件编码。');
+    }
+    return {
+      uri,
+      id: git.id,
+      base,
+      current,
+      disk,
+      version: doc?.version,
+      dirty: !!doc?.isDirty,
+      root,
+      stamp: token(git.id, base, current, disk),
+    };
+  }
+
+  rawRows() {
+    const result = new Map<string, FileRow>();
+    const add = (uri: v.Uri, state: FileRow['state'], fresh = false, missing = false) => {
+      if (uri.scheme !== 'file' || !v.workspace.getWorkspaceFolder(uri)) return;
+      const file = key(uri),
+        prev = result.get(file);
+      if (prev?.state === 'conflict') return;
+      result.set(file, {
+        kind: 'file',
+        uri,
+        state,
+        fresh: prev?.fresh || fresh,
+        missing,
+        staged: state === 'staged' || prev?.staged,
+        dirty: false,
+      });
+    };
+    for (const repo of this.api.repositories) {
+      const { indexChanges, workingTreeChanges, untrackedChanges, mergeChanges } = repo.state;
+      for (const change of indexChanges)
+        add(
+          change.uri,
+          'staged',
+          change.status === GitStatus.AddedToIndex,
+          change.status === GitStatus.DeletedFromIndex
+        );
+      for (const change of workingTreeChanges)
+        add(
+          change.uri,
+          'pending',
+          change.status === GitStatus.Untracked,
+          change.status === GitStatus.Deleted
+        );
+      for (const change of untrackedChanges ?? []) add(change.uri, 'pending', true);
+      for (const change of mergeChanges) add(change.uri, 'conflict');
+    }
+    for (const file of this.session.anchors.keys())
+      if (!result.has(file)) {
+        add(v.Uri.file(file), 'pending');
+        const row = result.get(file);
+        if (row) row.anchorOnly = true;
+      }
+    for (const doc of v.workspace.textDocuments) {
+      if (doc.uri.scheme !== 'file' || !doc.isDirty || !this.api.getRepository(doc.uri)) continue;
+      add(doc.uri, 'pending');
+      const row = result.get(key(doc.uri));
+      if (row) row.dirty = true;
+    }
+    return result;
+  }
+
+  async rows() {
+    await this.validateAnchors();
+    const rows = this.rawRows();
+    const checks = [...rows.values()].filter(
+      (r) => r.state !== 'conflict' && (r.dirty || this.session.anchors.has(key(r.uri)))
+    );
+    await inBatches(checks, async (row) => {
+      const file = key(row.uri);
+      try {
+        const s = await this.snapshot(row.uri);
+        row.missing = s.current === null;
+        if (!same(s.base, s.current)) row.state = 'pending';
+        else if (row.anchorOnly) rows.delete(file);
+        else if (this.session.anchors.has(file) || (s.dirty && !same(s.disk, s.current)))
+          row.state = 'reviewed';
+        else if (this.repo(row.uri).state.indexChanges.some((c) => key(c.uri) === file)) row.state = 'staged';
+        else rows.delete(file);
+      } catch (e) {
+        if (e instanceof Error && e.message.includes('被 Git 忽略')) rows.delete(file);
+      }
+    });
+    return rows;
+  }
+
+  async refresh() {
+    await Promise.all(this.api.repositories.map((r) => r.status()));
+    this.invalidate();
+  }
+
+  async start() {
+    await this.refresh();
+    const files = [...this.rawRows().values()].filter((x) => x.state === 'pending' || x.state === 'reviewed');
+    if (files.length > 500) throw new Error('有超过 500 个改动文件，请先在 Git 中整理改动。');
+    const snapshots = new Map<string, Anchor>();
+    const skipped: string[] = [];
+    let size = 0;
+    await inBatches(files, async (row) => {
+      try {
+        const s = await this.snapshot(row.uri, true);
+        assertFresh(s);
+        size += s.current?.length ?? 0;
+        if (size <= 16 * 1024 * 1024) snapshots.set(key(row.uri), { id: s.id, text: s.current });
+      } catch (e) {
+        if (e instanceof Error && e.message.includes('被 Git 忽略')) return;
+        skipped.push(v.workspace.asRelativePath(row.uri));
+      }
+    });
+    if (size > 16 * 1024 * 1024) throw new Error('本轮快照超过 16M 字符，保留原审查基准。');
+    if (skipped.length)
+      throw new Error(
+        '未开始新一轮，无法读取 ' +
+          skipped.length +
+          ' 个文件（如 ' +
+          skipped[0] +
+          '）。请先处理大文件、二进制文件或编码问题。'
+      );
+    this.session.start(snapshots);
+    return snapshots.size;
+  }
+}
+
+export function changes(s: Snapshot) {
+  return blocks(s.base, s.current);
+}
+
+async function inBatches<T>(items: T[], fn: (item: T) => Promise<void>) {
+  for (let i = 0; i < items.length; i += 4) await Promise.all(items.slice(i, i + 4).map(fn));
+}

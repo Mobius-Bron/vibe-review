@@ -1,0 +1,467 @@
+import * as v from 'vscode';
+import { basename } from 'node:path';
+import { changed, restoreMissing } from './git';
+import { advance, oldLines, plain, type Block } from './review';
+import {
+  assertFresh,
+  changes,
+  docFor,
+  key,
+  Store,
+  type GitExtension,
+  type Repository,
+  type Snapshot,
+} from './store';
+import { activeReview, currentFile, Editors, ReviewTree, type ReviewNode } from './views';
+import { Highlights } from './highlights';
+import { Overview } from './overview';
+
+type Argument = v.Uri | { uri: v.Uri; stamp?: string; index?: number } | undefined;
+
+function target(arg: Argument) {
+  if (arg && 'uri' in arg) return { ...arg, uri: currentFile(arg.uri) };
+  return { uri: currentFile(arg), stamp: undefined, index: undefined };
+}
+
+function startOf(doc: v.TextDocument, line: number) {
+  return line >= doc.lineCount ? doc.lineAt(doc.lineCount - 1).range.end : new v.Position(line, 0);
+}
+
+function cursorSide(s: Snapshot) {
+  const editor = v.window.activeTextEditor;
+  if (!editor || key(currentFile(editor.document.uri)) !== key(s.uri))
+    throw new Error('请先在对比页面中选择一处改动。');
+  const left = editor.document.uri.scheme === 'vibe-review' && editor.document.uri.query === 'base';
+  if (plain(editor.document.getText()) !== plain(left ? s.base : s.current)) throw new Error(changed);
+  return {
+    line: editor.selection.active.line,
+    first: (b: Block) => Math.min(left ? b.oldStart : b.newStart, editor.document.lineCount - 1),
+    count: (b: Block) => (left ? b.removed : b.added),
+  };
+}
+
+function findBlock(s: Snapshot, index?: number) {
+  const parts = changes(s);
+  if (!parts.length) throw new Error('当前文件没有待审文本改动。');
+  if (index !== undefined) {
+    if (!Number.isInteger(index) || !parts[index]) throw new Error(changed);
+    return parts[index];
+  }
+  const { line, first, count } = cursorSide(s);
+  const block = parts.find((b) => line >= first(b) && line < first(b) + Math.max(1, count(b)));
+  if (!block) throw new Error('请把光标移到一处改动，或在“改动审查”中展开文件选择。');
+  return block;
+}
+
+class Workbench {
+  private readonly store: Store;
+  private readonly tree: ReviewTree;
+  private readonly editors: Editors;
+  private readonly highlights: Highlights;
+  private readonly overview: Overview;
+  private readonly view: v.TreeView<ReviewNode>;
+  private readonly explorer: v.TreeView<ReviewNode>;
+  private readonly status = v.window.createStatusBarItem('vibeReview.status', v.StatusBarAlignment.Left, 45);
+  private readonly repos = new Map<Repository, v.Disposable>();
+  private timer?: NodeJS.Timeout;
+  private readonly reloadTimers = new Map<Repository, NodeJS.Timeout>();
+  private generation = 0;
+  private counting?: { rows: ReviewTree['rows']; done: Promise<void> };
+  private busy = false;
+  private disposed = false;
+
+  constructor(context: v.ExtensionContext, api: ReturnType<GitExtension['getAPI']>) {
+    this.store = new Store(api);
+    this.tree = new ReviewTree(this.store);
+    this.editors = new Editors(this.store, this.tree);
+    this.editors.install(context);
+    this.highlights = new Highlights(this.store);
+    this.overview = new Overview(context.extensionUri, this.store, this.tree);
+    this.view = v.window.createTreeView('vibeReview.files', {
+      treeDataProvider: this.tree,
+      showCollapseAll: true,
+    });
+    this.explorer = v.window.createTreeView('vibeReview.explorer', {
+      treeDataProvider: this.tree.explorerProvider,
+      showCollapseAll: true,
+    });
+    this.status.command = 'vibeReview.show';
+    this.status.name = 'Vibe Review · 侧栏文件列表';
+    const attach = (repo: Repository) => {
+      this.repos.get(repo)?.dispose();
+      this.repos.set(
+        repo,
+        repo.state.onDidChange(() => this.schedule(true))
+      );
+      this.schedule(true);
+    };
+    const buttons = ['accept', 'reject'].map((id, index) => {
+      const item = v.window.createStatusBarItem('vibeReview.' + id, v.StatusBarAlignment.Left, 44 - index);
+      item.name = 'Vibe Review · ' + (index ? '打回' : '确认');
+      item.text = index ? '$(discard) 打回此处' : '$(check) 确认此处';
+      item.tooltip = index ? '恢复光标所在代码块' : '保留光标所在代码块，不暂存';
+      item.command = 'vibeReview.' + id;
+      return item;
+    });
+    const contextChanged = () => {
+      const review = activeReview();
+      for (const b of buttons) {
+        if (review && this.tree.rows.get(key(review))?.state === 'pending') b.show();
+        else b.hide();
+      }
+      void v.commands.executeCommand('setContext', 'vibeReview.inReview', !!review);
+    };
+    context.subscriptions.push(
+      this,
+      this.view,
+      this.explorer,
+      this.highlights,
+      this.overview,
+      this.status,
+      this.tree.didChange,
+      ...buttons,
+      this.tree.didChange.event(contextChanged),
+      this.explorer.onDidChangeVisibility(({ visible }) => {
+        if (visible) void this.countFiles();
+      }),
+      this.view.onDidChangeVisibility(({ visible }) => {
+        if (visible) void this.countFiles();
+      }),
+      api.onDidOpenRepository(attach),
+      api.onDidCloseRepository((repo) => {
+        clearTimeout(this.reloadTimers.get(repo));
+        this.reloadTimers.delete(repo);
+        this.repos.get(repo)?.dispose();
+        this.repos.delete(repo);
+        for (const file of this.store.session.anchors.keys())
+          if (!api.getRepository(v.Uri.file(file))) this.store.session.forget(file);
+        this.schedule(true);
+      }),
+      v.workspace.onDidChangeTextDocument((e) => {
+        if (e.document.uri.scheme === 'file') this.schedule();
+        if (e.contentChanges.length && !e.document.isDirty) this.afterDiskChange(e.document.uri);
+        if (e.document.uri.scheme === 'vibe-review' && e.document.uri.query === 'base')
+          void this.highlights.paint(this.tree.rows);
+      }),
+      v.workspace.onDidSaveTextDocument((d) => {
+        if (d.uri.scheme === 'file') {
+          this.schedule(true);
+          this.afterDiskChange(d.uri);
+        }
+      }),
+      v.workspace.onDidCloseTextDocument((d) => {
+        if (d.uri.scheme === 'file') this.schedule();
+      }),
+      v.workspace.onDidChangeWorkspaceFolders(() => this.schedule(true)),
+      v.workspace.onDidChangeConfiguration((e) => {
+        if (e.affectsConfiguration('vibeReview')) this.schedule();
+      }),
+      v.window.tabGroups.onDidChangeTabs(contextChanged),
+      v.window.tabGroups.onDidChangeTabGroups(contextChanged),
+      v.window.onDidChangeVisibleTextEditors(() => void this.highlights.paint(this.tree.rows)),
+      v.window.onDidChangeActiveTextEditor(contextChanged)
+    );
+    contextChanged();
+    for (const repo of api.repositories) attach(repo);
+
+    const command = (id: string, run: (arg: Argument, line?: number) => unknown, exclusive = false) => {
+      context.subscriptions.push(
+        v.commands.registerCommand('vibeReview.' + id, async (arg: Argument, line?: number) => {
+          if (exclusive && this.busy) {
+            this.notice('正在处理上一处改动，请稍候。');
+            return;
+          }
+          if (exclusive) this.busy = true;
+          try {
+            return await run(arg, line);
+          } catch (e) {
+            void v.window.showWarningMessage('Vibe Review · ' + (e instanceof Error ? e.message : String(e)));
+            this.schedule(true);
+            return false;
+          } finally {
+            if (exclusive) this.busy = false;
+          }
+        })
+      );
+    };
+    command('show', async () => {
+      const uri = activeReview() ?? v.window.activeTextEditor?.document.uri;
+      await v.commands.executeCommand('vibeReview.explorer.focus');
+      await this.countFiles();
+      const row = uri && this.tree.rows.get(key(uri));
+      if (row && this.tree.getParent(row)) {
+        // A second refresh can replace the row between focus and reveal.
+        try {
+          await this.explorer.reveal(row, { select: true, focus: true });
+        } catch {
+          /* The list is already open. */
+        }
+      }
+      const groups = (await this.tree.getChildren()).filter((n) => n.kind === 'group');
+      return {
+        visible: this.explorer.visible,
+        groups: Object.fromEntries(groups.map((g) => [g.category, g.files.length])),
+        lineCounts: Object.fromEntries(groups.map((g) => [g.category, this.tree.getTreeItem(g).description])),
+      };
+    });
+    const filter = (onlyPending: boolean) => {
+      this.tree.onlyPending = onlyPending;
+      this.tree.setRows(this.tree.rows);
+      this.updateTitles();
+      return v.commands.executeCommand('setContext', 'vibeReview.onlyPending', onlyPending);
+    };
+    command('pendingOnly', () => filter(true));
+    command('allFiles', () => filter(false));
+    command('overview', async () => {
+      const initial = activeReview() ?? v.window.activeTextEditor?.document.uri;
+      if (!this.tree.rows.size) await this.render();
+      this.overview.show(initial);
+    });
+    command('open', (arg) => this.open(arg));
+    command('compare', (arg) => this.editors.compare(target(arg).uri));
+    command('source', (arg, line) => this.editors.source(target(arg).uri, line));
+    command('refresh', async () => {
+      await this.store.refresh();
+      await this.render();
+    });
+    command('start', () => this.start(), true);
+    command(
+      'undo',
+      async () => {
+        const file = this.store.session.undo();
+        if (!file) {
+          this.notice('没有可撤销的确认。打回的文本可用 Ctrl+Z 撤销。');
+          return;
+        }
+        await this.render();
+        this.notice('已撤销确认 · ' + basename(file));
+      },
+      true
+    );
+    command(
+      'reset',
+      async () => {
+        this.store.session.reset();
+        this.store.invalidate();
+        await this.render();
+        this.notice('已恢复与 Git 暂存区对比，文件内容保持不变。');
+      },
+      true
+    );
+    for (const accept of [true, false])
+      for (const whole of [true, false])
+        command(
+          (accept ? 'accept' : 'reject') + (whole ? 'File' : ''),
+          (arg) => this.decide(arg, accept, whole),
+          true
+        );
+    command('next', () => this.navigate(1));
+    command('prev', () => this.navigate(-1));
+    this.schedule();
+  }
+
+  private notice(text: string) {
+    v.window.setStatusBarMessage('$(checklist) ' + text, 4000);
+  }
+
+  private schedule(git = false) {
+    if (git) this.store.invalidate();
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => void this.render().catch((e) => console.error('Vibe Review', e)), 250);
+  }
+
+  // A document can reload from disk before vscode.git has installed its file watchers.
+  private afterDiskChange(uri: v.Uri) {
+    if (uri.scheme !== 'file' || !v.workspace.getConfiguration('git', uri).get('autorefresh', true)) return;
+    const repo = this.store.api.getRepository(uri);
+    if (!repo) return;
+    clearTimeout(this.reloadTimers.get(repo));
+    this.reloadTimers.set(
+      repo,
+      setTimeout(() => {
+        this.reloadTimers.delete(repo);
+        void repo.status().catch((e) => console.warn('Vibe Review · Git 刷新失败', e));
+      }, 850)
+    );
+  }
+
+  private async render() {
+    const id = ++this.generation;
+    const rows = await this.store.rows();
+    if (id !== this.generation || this.disposed) return;
+    this.tree.setRows(rows);
+    if (this.view.visible || this.explorer.visible) void this.countFiles();
+    this.editors.lenses.fire();
+    this.updateTitles();
+    this.overview.update();
+    await this.editors.syncOpen();
+    if (id === this.generation && !this.disposed) await this.highlights.paint(this.tree.rows);
+  }
+
+  private countFiles() {
+    const rows = this.tree.rows;
+    if (this.counting?.rows === rows) return this.counting.done;
+    const cancelled = () => this.disposed || rows !== this.tree.rows;
+    const done = this.store
+      .countFiles(rows, cancelled)
+      .then(() => {
+        if (!cancelled()) this.tree.didChange.fire();
+      })
+      .catch((e) => console.error('Vibe Review · 无法统计行数', e));
+    this.counting = { rows, done };
+    return done;
+  }
+
+  private updateTitles() {
+    const rows = this.tree.rows;
+    const total = [...rows.values()].filter((x) => x.state === 'pending').length;
+    const active = this.store.api.repositories.length > 0;
+    const started = this.store.session.started;
+    this.view.description = active
+      ? (started ? '本轮 · ' : '') + total + (this.tree.onlyPending ? ' 仅待审' : ' 待审')
+      : undefined;
+    this.explorer.description = active
+      ? (this.tree.onlyPending ? '仅待审 ' : '') + total + '/' + rows.size
+      : undefined;
+    this.view.badge = total ? { value: total, tooltip: total + ' 个文件待审' } : undefined;
+    this.status.text = '$(diff-multiple) ' + rows.size + ' 文件 · ' + total + ' 待审';
+    this.status.tooltip = '在资源管理器中显示改动文件 · 共 ' + rows.size + ' 个文件，' + total + ' 个待审';
+    if (active && v.workspace.getConfiguration('vibeReview').get('showStatusBar', true)) this.status.show();
+    else this.status.hide();
+    void v.commands.executeCommand('setContext', 'vibeReview.hasRepo', active);
+  }
+
+  private async start() {
+    const count = await v.window.withProgress(
+      { location: v.ProgressLocation.Notification, title: 'Vibe Review · 正在记录现有改动' },
+      () => this.store.start()
+    );
+    await this.render();
+    this.notice('已开始本轮审查，保留了 ' + count + ' 个文件的现有改动。');
+    return count;
+  }
+
+  private async open(arg: Argument) {
+    const { uri, stamp, index } = target(arg);
+    const s = await this.store.snapshot(uri, true);
+    assertFresh(s, stamp);
+    if (!changes(s).length) {
+      if (this.tree.rows.has(key(uri))) return this.editors.compare(uri);
+      this.notice('此文件没有待审改动。');
+      return;
+    }
+    await this.editors.open(s, index ?? 0);
+    this.schedule();
+  }
+
+  private async navigate(direction: number) {
+    const uri = currentFile();
+    const s = await this.store.snapshot(uri, true);
+    const { line, first } = cursorSide(s);
+    const parts = changes(s);
+    const candidates = parts.map((b, index) => ({ line: first(b), index }));
+    if (direction < 0) candidates.reverse();
+    const pick = candidates.find((x) => (x.line - line) * direction > 0);
+    if (pick) return this.editors.open(s, pick.index);
+    const pending = [...this.tree.rows.values()].filter((x) => x.state === 'pending');
+    if (direction < 0) pending.reverse();
+    const current = pending.findIndex((x) => key(x.uri) === key(uri));
+    const other = pending[(current + 1) % pending.length];
+    if (other) {
+      const next = await this.store.snapshot(other.uri, true);
+      const count = changes(next).length;
+      if (count) return this.editors.open(next, direction > 0 ? 0 : count - 1);
+    }
+    if (candidates.length) return this.editors.open(s, candidates[0].index);
+    this.notice('暂无下一处待审改动。');
+  }
+
+  private async decide(arg: Argument, accept: boolean, whole: boolean) {
+    const { uri, stamp, index } = target(arg);
+    const file = key(uri);
+    const current = activeReview();
+    const onReview = current && key(current) === file;
+    const expected = stamp ?? (onReview ? this.editors.stamps.get(file) : undefined);
+    if (onReview && !expected) throw new Error(changed);
+    const s = await this.store.snapshot(uri, true);
+    assertFresh(s, expected);
+    if (!changes(s).length) throw new Error('没有待审的文本改动。');
+    const block = whole ? undefined : findBlock(s, index);
+    if (accept) {
+      this.store.session.accept(file, { id: s.id, text: advance(s.base, s.current, block) });
+      this.notice('已确认' + (whole ? '整个文件' : '此处改动') + ' · ' + basename(file));
+    } else if (!(await this.reject(s, block))) return false;
+    await this.render();
+    return true;
+  }
+
+  private async reject(s: Snapshot, block?: Block) {
+    const uri = s.uri,
+      file = key(uri);
+    const newFile = s.base === null;
+    const deleted = s.current === null;
+    if (newFile && (s.dirty || s.disk === null))
+      throw new Error('新增文件含有未保存内容，请先保存并重新检查。');
+    if (!block || newFile || deleted) {
+      const label = newFile ? '移到回收站' : deleted ? '恢复文件' : '打回待审改动';
+      const detail = newFile
+        ? '将移除整个新增文件。请先确认当前系统支持回收站。'
+        : deleted
+          ? '将从审查基准恢复此文件。已有同名文件时会停止。'
+          : '将恢复所有待审代码块。本轮已确认的内容会保留，文本编辑可用 Ctrl+Z 撤销。';
+      const choice = await v.window.showWarningMessage(
+        label + ' · ' + v.workspace.asRelativePath(uri, true),
+        { modal: true, detail },
+        label
+      );
+      if (choice !== label) return false;
+    }
+
+    if (newFile || deleted) {
+      const now = await this.store.snapshot(uri, true);
+      assertFresh(now, s.stamp);
+      if (newFile) {
+        if (now.dirty || now.disk === null) throw new Error(changed);
+        await v.workspace.fs.delete(uri, { useTrash: true, recursive: false });
+      } else {
+        await restoreMissing(now.root, file, s.base!);
+      }
+      await this.store.refresh();
+      this.notice((newFile ? '已移除新增文件' : '已恢复文件') + ' · ' + basename(file));
+      return true;
+    }
+
+    const doc = docFor(uri) ?? (await v.workspace.openTextDocument(uri));
+    if (!this.overview.active && !v.window.visibleTextEditors.some((editor) => editor.document === doc))
+      await v.window.showTextDocument(doc, { preview: false });
+    const now = await this.store.snapshot(uri, true);
+    assertFresh(now, s.stamp);
+    if (doc.isClosed || plain(doc.getText()) !== plain(s.current)) throw new Error(changed);
+    const edit = new v.WorkspaceEdit();
+    const from = block ? block.newStart : 0;
+    const to = block ? from + block.added : doc.lineCount;
+    const replacement = block ? oldLines(s.base, block) : plain(s.base);
+    edit.replace(uri, new v.Range(startOf(doc, from), startOf(doc, to)), replacement);
+    if (!(await v.workspace.applyEdit(edit))) throw new Error(changed);
+    this.notice(
+      this.overview.active
+        ? '已打回 · 可打开 ' + basename(file) + ' 检查并保存。'
+        : '已打回 · Ctrl+Z 可撤销，按 Ctrl+S 保存。'
+    );
+    return true;
+  }
+
+  dispose() {
+    this.disposed = true;
+    for (const timer of this.reloadTimers.values()) clearTimeout(timer);
+    clearTimeout(this.timer);
+    for (const listener of this.repos.values()) listener.dispose();
+  }
+}
+
+export async function activate(context: v.ExtensionContext) {
+  const git = v.extensions.getExtension<GitExtension>('vscode.git');
+  if (!git) throw new Error('请启用 VS Code 内置 Git 扩展。');
+  const api = (await git.activate()).getAPI(1);
+  new Workbench(context, api);
+}

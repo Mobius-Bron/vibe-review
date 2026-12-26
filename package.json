@@ -1,0 +1,392 @@
+{
+  "name": "vibe-review",
+  "displayName": "Vibe Review · 改动审查",
+  "version": "0.4.0",
+  "description": "在 VS Code 中审查 AI、外部工具和手写的文件改动。逐块确认或打回，保留每轮开始前的工作。",
+  "publisher": "vscodetool",
+  "private": true,
+  "engines": {
+    "vscode": "^1.96.0"
+  },
+  "categories": [
+    "SCM Providers",
+    "Other"
+  ],
+  "keywords": [
+    "git",
+    "review",
+    "diff",
+    "vibe coding",
+    "AI"
+  ],
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "extensionDependencies": [
+    "vscode.git"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    },
+    "virtualWorkspaces": {
+      "supported": false
+    }
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "vibeReview.overview",
+        "title": "改动总览",
+        "category": "Vibe Review",
+        "icon": "$(diff-multiple)"
+      },
+      {
+        "command": "vibeReview.show",
+        "title": "显示侧栏文件列表",
+        "category": "Vibe Review",
+        "icon": "$(checklist)"
+      },
+      {
+        "command": "vibeReview.pendingOnly",
+        "title": "只看待审文件",
+        "category": "Vibe Review",
+        "icon": "$(filter)"
+      },
+      {
+        "command": "vibeReview.allFiles",
+        "title": "显示全部改动文件",
+        "category": "Vibe Review",
+        "icon": "$(filter-filled)"
+      },
+      {
+        "command": "vibeReview.open",
+        "title": "审查文件改动",
+        "category": "Vibe Review",
+        "icon": "$(diff)"
+      },
+      {
+        "command": "vibeReview.source",
+        "title": "打开工作区文件",
+        "category": "Vibe Review",
+        "icon": "$(go-to-file)"
+      },
+      {
+        "command": "vibeReview.compare",
+        "title": "查看与上次提交的完整差异",
+        "category": "Vibe Review",
+        "icon": "$(git-commit)"
+      },
+      {
+        "command": "vibeReview.refresh",
+        "title": "刷新改动",
+        "category": "Vibe Review",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "vibeReview.start",
+        "title": "开始本轮审查（保留现有修改）",
+        "category": "Vibe Review",
+        "icon": "$(bookmark)"
+      },
+      {
+        "command": "vibeReview.reset",
+        "title": "重新审查所有未暂存的改动",
+        "category": "Vibe Review",
+        "icon": "$(discard)"
+      },
+      {
+        "command": "vibeReview.undo",
+        "title": "撤销上次确认",
+        "category": "Vibe Review",
+        "icon": "$(undo)"
+      },
+      {
+        "command": "vibeReview.accept",
+        "title": "确认此处改动",
+        "category": "Vibe Review",
+        "icon": "$(check)"
+      },
+      {
+        "command": "vibeReview.reject",
+        "title": "打回此处改动",
+        "category": "Vibe Review",
+        "icon": "$(discard)"
+      },
+      {
+        "command": "vibeReview.acceptFile",
+        "title": "确认整个文件",
+        "category": "Vibe Review",
+        "icon": "$(check-all)"
+      },
+      {
+        "command": "vibeReview.rejectFile",
+        "title": "打回整个文件的待审改动",
+        "category": "Vibe Review",
+        "icon": "$(discard)"
+      },
+      {
+        "command": "vibeReview.next",
+        "title": "下一处待审改动",
+        "category": "Vibe Review",
+        "icon": "$(arrow-down)"
+      },
+      {
+        "command": "vibeReview.prev",
+        "title": "上一处待审改动",
+        "category": "Vibe Review",
+        "icon": "$(arrow-up)"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "vibeReview",
+          "title": "Vibe Review",
+          "icon": "media/review.svg"
+        }
+      ]
+    },
+    "views": {
+      "vibeReview": [
+        {
+          "id": "vibeReview.files",
+          "name": "改动审查",
+          "icon": "media/review.svg",
+          "contextualTitle": "Vibe Review"
+        }
+      ],
+      "explorer": [
+        {
+          "id": "vibeReview.explorer",
+          "name": "Vibe Review · 改动文件",
+          "visibility": "visible",
+          "icon": "media/review.svg",
+          "contextualTitle": "Vibe Review"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "vibeReview.files",
+        "contents": "打开受信任的 Git 工作区后，可在这里逐块审查改动。",
+        "when": "!vibeReview.hasRepo"
+      },
+      {
+        "view": "vibeReview.files",
+        "contents": "暂无待审改动。保存外部修改或直接在编辑器中输入，文件会出现在这里。\n[开始本轮审查](command:vibeReview.start)",
+        "when": "vibeReview.hasRepo"
+      },
+      {
+        "view": "vibeReview.explorer",
+        "contents": "打开受信任的 Git 工作区后，可在这里逐块审查改动。",
+        "when": "!vibeReview.hasRepo"
+      },
+      {
+        "view": "vibeReview.explorer",
+        "contents": "暂无待审改动。保存外部修改或直接在编辑器中输入，文件会出现在这里。\n[开始本轮审查](command:vibeReview.start)",
+        "when": "vibeReview.hasRepo"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "vibeReview.overview",
+          "when": "(view == vibeReview.files || view == vibeReview.explorer) && vibeReview.hasRepo",
+          "group": "navigation@0"
+        },
+        {
+          "command": "vibeReview.start",
+          "when": "(view == vibeReview.files || view == vibeReview.explorer) && vibeReview.hasRepo",
+          "group": "navigation@1"
+        },
+        {
+          "command": "vibeReview.undo",
+          "when": "(view == vibeReview.files || view == vibeReview.explorer) && vibeReview.hasRepo",
+          "group": "review@1"
+        },
+        {
+          "command": "vibeReview.refresh",
+          "when": "(view == vibeReview.files || view == vibeReview.explorer) && vibeReview.hasRepo",
+          "group": "navigation@3"
+        },
+        {
+          "command": "vibeReview.reset",
+          "when": "(view == vibeReview.files || view == vibeReview.explorer) && vibeReview.hasRepo",
+          "group": "review@4"
+        },
+        {
+          "command": "vibeReview.pendingOnly",
+          "when": "(view == vibeReview.files || view == vibeReview.explorer) && vibeReview.hasRepo && !vibeReview.onlyPending",
+          "group": "navigation@2"
+        },
+        {
+          "command": "vibeReview.allFiles",
+          "when": "(view == vibeReview.files || view == vibeReview.explorer) && vibeReview.hasRepo && vibeReview.onlyPending",
+          "group": "navigation@2"
+        },
+        {
+          "command": "vibeReview.show",
+          "when": "view == workbench.explorer.fileView && vibeReview.hasRepo",
+          "group": "navigation@12"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "vibeReview.open",
+          "when": "view == vibeReview.explorer && viewItem == sourceFile",
+          "group": "open@1"
+        },
+        {
+          "command": "vibeReview.compare",
+          "when": "view == vibeReview.explorer && viewItem == sourceFile",
+          "group": "open@2"
+        },
+        {
+          "command": "vibeReview.acceptFile",
+          "when": "(view == vibeReview.files || view == vibeReview.explorer) && (viewItem == pending || viewItem == pendingDeleted)",
+          "group": "inline@1"
+        },
+        {
+          "command": "vibeReview.rejectFile",
+          "when": "(view == vibeReview.files || view == vibeReview.explorer) && (viewItem == pending || viewItem == pendingDeleted)",
+          "group": "inline@2"
+        },
+        {
+          "command": "vibeReview.source",
+          "when": "(view == vibeReview.files || view == vibeReview.explorer) && viewItem == pending",
+          "group": "open@3"
+        },
+        {
+          "command": "vibeReview.compare",
+          "when": "(view == vibeReview.files || view == vibeReview.explorer) && (viewItem == pending || viewItem == pendingDeleted)",
+          "group": "open@4"
+        },
+        {
+          "command": "vibeReview.accept",
+          "when": "(view == vibeReview.files || view == vibeReview.explorer) && viewItem == hunk",
+          "group": "inline@1"
+        },
+        {
+          "command": "vibeReview.reject",
+          "when": "(view == vibeReview.files || view == vibeReview.explorer) && viewItem == hunk",
+          "group": "inline@2"
+        },
+        {
+          "command": "vibeReview.compare",
+          "when": "(view == vibeReview.files || view == vibeReview.explorer) && (viewItem == reviewed || viewItem == reviewedDeleted)",
+          "group": "inline@1"
+        },
+        {
+          "command": "vibeReview.source",
+          "when": "(view == vibeReview.files || view == vibeReview.explorer) && viewItem == reviewed",
+          "group": "open@2"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "vibeReview.overview",
+          "when": "vibeReview.inReview",
+          "group": "navigation@0"
+        },
+        {
+          "command": "vibeReview.open",
+          "when": "vibeReview.hasRepo && resourceScheme == file && !isInDiffEditor",
+          "group": "navigation@1"
+        },
+        {
+          "command": "vibeReview.prev",
+          "when": "vibeReview.inReview",
+          "group": "navigation@1"
+        },
+        {
+          "command": "vibeReview.next",
+          "when": "vibeReview.inReview",
+          "group": "navigation@2"
+        },
+        {
+          "command": "vibeReview.acceptFile",
+          "when": "vibeReview.inReview",
+          "group": "navigation@3"
+        },
+        {
+          "command": "vibeReview.rejectFile",
+          "when": "vibeReview.inReview",
+          "group": "navigation@4"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "vibeReview.open",
+          "when": "vibeReview.hasRepo && resourceScheme == file",
+          "group": "vibe@1"
+        },
+        {
+          "command": "vibeReview.compare",
+          "when": "vibeReview.hasRepo && resourceScheme == file",
+          "group": "vibe@2"
+        },
+        {
+          "command": "vibeReview.accept",
+          "when": "vibeReview.hasRepo && resourceScheme == file",
+          "group": "vibe@3"
+        },
+        {
+          "command": "vibeReview.reject",
+          "when": "vibeReview.hasRepo && resourceScheme == file",
+          "group": "vibe@4"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "vibeReview.open",
+          "when": "vibeReview.hasRepo && resourceScheme == file && !explorerResourceIsFolder",
+          "group": "vibe@1"
+        },
+        {
+          "command": "vibeReview.compare",
+          "when": "vibeReview.hasRepo && resourceScheme == file && !explorerResourceIsFolder",
+          "group": "vibe@2"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Vibe Review",
+      "properties": {
+        "vibeReview.highlights": {
+          "type": "boolean",
+          "default": true,
+          "description": "在编辑器中用绿底标记新增行、红底显示删除内容，在审查页用红绿背景标出旧行和新行。"
+        },
+        "vibeReview.codeLens": {
+          "type": "boolean",
+          "default": true,
+          "description": "在普通编辑器及审查页面的改动上方显示确认、打回和对比入口。"
+        },
+        "vibeReview.showStatusBar": {
+          "type": "boolean",
+          "default": true,
+          "description": "显示改动文件和待审文件的数量，点击定位到资源管理器中的改动文件列表。"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "build": "tsc --noEmit && esbuild src/extension.ts --bundle --external:vscode --platform=node --target=node20 --outfile=dist/extension.js",
+    "test": "tsc && node --test .test/test/*.test.js",
+    "format": "prettier --write \"src/**/*.ts\" \"test/*.{ts,cjs}\" \"media/*.{js,css}\" package.json",
+    "vscode:prepublish": "npm run build",
+    "package": "vsce package --no-dependencies --allow-missing-repository --skip-license"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "@types/vscode": "1.96.0",
+    "@vscode/vsce": "4.1.1",
+    "esbuild": "0.28.2",
+    "prettier": "3.6.2",
+    "typescript": "5.9.3",
+    "diff": "8.0.4"
+  }
+}

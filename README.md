@@ -1,0 +1,2 @@
+# vibe-review
+Vibecoding开发时的辅助插件，可以在vscode中查看如codex和deepseek harness这种没有编辑器页面的ai的修改内容。提供类似git review一样的节目本地查看ai对文件的增删改查，方便人工检验ai生成内容的质量，确认没有脱离现有项目框架或者使用了低质量代码。

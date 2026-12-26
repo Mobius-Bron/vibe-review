@@ -1,0 +1,9 @@
+**/*
+!README.md
+!CHANGELOG.md
+!package.json
+!media/review.svg
+!media/overview.js
+!media/overview.css
+!THIRD-PARTY-NOTICES.txt
+!dist/extension.js
