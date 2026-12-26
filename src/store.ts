@@ -1,6 +1,8 @@
 import * as v from 'vscode';
+import { lstat } from 'node:fs/promises';
 import { Git, readDisk, token, changed, tooLarge, type LineCounts } from './git';
 import { fileCounts } from './presentation';
+import { Preferences } from './options';
 import { Session, type Anchor, type Content, same, withStyle, plain, blocks } from './review';
 
 // Only the public portion of vscode.git API v1 used here.
@@ -22,7 +24,7 @@ export interface Repository {
     indexChanges: readonly Change[];
     mergeChanges: readonly Change[];
     onDidChange: v.Event<void>;
-    HEAD?: { commit?: string };
+    HEAD?: { commit?: string; name?: string };
   };
   status(): Promise<void>;
 }
@@ -47,6 +49,7 @@ export interface FileRow {
   staged?: boolean;
   anchorOnly?: boolean;
   stats?: LineCounts | null;
+  modified?: number;
 }
 
 export function key(uri: v.Uri) {
@@ -77,15 +80,54 @@ export function assertFresh(snapshot: Snapshot, expected?: string) {
 
 export class Store {
   readonly session = new Session();
+  readonly preferences = new Preferences();
   private cache = new Map<string, Promise<Anchor>>();
   private savedCounts = new Map<string, LineCounts | null>();
+  private readonly touched = new Map<string, number>();
+  private readonly mtimes = new Map<string, number>();
+  touch(uri: v.Uri) {
+    if (uri.scheme === 'file' && !this.preferences.ignored(uri)) this.touched.set(key(uri), Date.now());
+  }
   private checkAnchors = false;
   constructor(readonly api: GitAPI) {}
 
   invalidate() {
+    this.mtimes.clear();
     this.cache.clear();
     this.savedCounts = new Map();
     this.checkAnchors = true;
+  }
+
+  scope() {
+    return JSON.stringify(
+      this.api.repositories
+        .map((r) => [r.rootUri.fsPath, r.state.HEAD?.name || r.state.HEAD?.commit || 'unborn'])
+        .sort()
+    );
+  }
+  headKey() {
+    return JSON.stringify(
+      this.api.repositories.map((r) => [r.rootUri.fsPath, r.state.HEAD?.commit || '']).sort()
+    );
+  }
+  indexVersion(uri: v.Uri, fresh = false) {
+    if (this.preferences.ignored(uri)) throw new Error('已按忽略规则跳过文件。');
+    return this.index(this.repo(uri), uri, fresh);
+  }
+  async indexIds(files: string[]) {
+    const repos = new Map<Repository, string[]>(),
+      out = new Map<string, string>();
+    for (const file of files) {
+      const repo = this.api.getRepository(v.Uri.file(file));
+      if (!repo) continue;
+      if (!repos.has(repo)) repos.set(repo, []);
+      repos.get(repo)!.push(file);
+    }
+    for (const [repo, paths] of repos) {
+      const ids = await this.git(repo).indexIds(paths);
+      paths.forEach((p, i) => out.set(p, ids[i]));
+    }
+    return out;
   }
 
   private async validateAnchors() {
@@ -94,10 +136,7 @@ export class Store {
     const groups = new Map<Repository, string[]>();
     for (const file of this.session.anchors.keys()) {
       const repo = this.api.getRepository(v.Uri.file(file));
-      if (!repo) {
-        this.session.forget(file);
-        continue;
-      }
+      if (!repo) continue;
       if (!groups.has(repo)) groups.set(repo, []);
       groups.get(repo)!.push(file);
     }
@@ -207,6 +246,7 @@ export class Store {
   }
 
   async snapshot(uri: v.Uri, fresh = false): Promise<Snapshot> {
+    if (this.preferences.ignored(uri)) throw new Error('已按忽略规则跳过文件。');
     const repo = this.repo(uri);
     const file = key(uri),
       root = repo.rootUri.fsPath;
@@ -252,7 +292,7 @@ export class Store {
   rawRows() {
     const result = new Map<string, FileRow>();
     const add = (uri: v.Uri, state: FileRow['state'], fresh = false, missing = false) => {
-      if (uri.scheme !== 'file' || !v.workspace.getWorkspaceFolder(uri)) return;
+      if (this.preferences.ignored(uri)) return;
       const file = key(uri),
         prev = result.get(file);
       if (prev?.state === 'conflict') return;
@@ -320,6 +360,19 @@ export class Store {
       } catch (e) {
         if (e instanceof Error && e.message.includes('被 Git 忽略')) rows.delete(file);
       }
+    });
+    for (const file of this.touched.keys()) if (!rows.has(file)) this.touched.delete(file);
+    await inBatches([...rows.values()], async (row) => {
+      const file = key(row.uri);
+      if (row.missing && !this.touched.has(file)) this.touched.set(file, Date.now());
+      const mtime =
+        this.mtimes.get(file) ??
+        (await lstat(file).then(
+          (s) => s.mtimeMs,
+          () => 0
+        ));
+      this.mtimes.set(file, mtime);
+      row.modified = Math.max(mtime, this.touched.get(file) ?? 0);
     });
     return rows;
   }

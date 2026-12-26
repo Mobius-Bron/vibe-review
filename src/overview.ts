@@ -43,6 +43,7 @@ function page(webview: v.Webview, media: v.Uri) {
   <div class="toolbar">
     <div id="summary" aria-live="polite"></div>
     <button id="acceptAll" class="primary" disabled>一键确认全部</button>
+    <button id="rejectSelected" class="danger" hidden>打回选中</button>
     <button id="undo" class="secondary" hidden>撤销确认</button>
     <button id="refresh" title="刷新 Git 文件状态" aria-label="刷新">
       <svg width="15" height="15" viewBox="0 0 16 16" stroke="currentColor" fill="none" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 6A5.7 5.7 0 1 0 13 11M13.5 2v4h-4"/></svg>
@@ -55,6 +56,7 @@ function page(webview: v.Webview, media: v.Uri) {
       <div class="tabs"><button id="all">全部</button><button id="pending">待审</button></div>
       <div class="search"><svg width="14" height="14" viewBox="0 0 16 16" stroke="currentColor" fill="none" stroke-width="1.4"><circle cx="6.5" cy="6.5" r="4.7"/><path d="M10 10l4.5 4.5"/></svg>
       <input type="search" id="query" placeholder="搜索文件名或路径" aria-label="搜索文件名或路径" autocomplete="off" spellcheck="false"></div>
+      <div class="choose"><button id="selectAll">全选</button><button id="invert">反选</button><button id="selectNone">清空</button><button id="sort">最近修改</button></div>
     </div>
     <nav id="files" aria-label="改动文件"></nav>
   </aside>
@@ -148,6 +150,28 @@ export class Overview implements v.Disposable {
       return;
     }
     if (msg.action === 'refresh') return v.commands.executeCommand('vibeReview.refresh');
+    if (msg.action === 'sort') return v.commands.executeCommand('vibeReview.toggleSort');
+    if (msg.action === 'selectFile' && msg.version === this.version && typeof msg.id === 'number') {
+      const row = this.rows[msg.id];
+      if (row?.state === 'pending') return v.commands.executeCommand('vibeReview.selectFile', row.uri);
+      return;
+    }
+    if (msg.action === 'checkList' && msg.version === this.version && Array.isArray(msg.ids)) {
+      const ids = new Set(msg.ids);
+      return v.commands.executeCommand(
+        'vibeReview.setSelection',
+        this.rows.filter((_, i) => ids.has(i)).map((f) => f.uri)
+      );
+    }
+    if (msg.action === 'rejectSelected') {
+      try {
+        if (msg.version === this.version && this.tree.chosen.length)
+          await v.commands.executeCommand('vibeReview.rejectSelected');
+      } finally {
+        this.send({ kind: 'batchEnd' });
+      }
+      return;
+    }
     if (msg.action === 'acceptAll' || msg.action === 'undo') {
       try {
         if (msg.version !== this.version) return;
@@ -211,11 +235,15 @@ export class Overview implements v.Disposable {
     const version = ++this.version;
     const order = { pending: 0, conflict: 1, reviewed: 2, staged: 3 };
     this.rows = Array.from(this.tree.rows.values()).sort(
-      (a, b) => order[a.state] - order[b.state] || key(a.uri).localeCompare(key(b.uri))
+      (a, b) =>
+        (this.tree.recent ? (b.modified ?? 0) - (a.modified ?? 0) : 0) ||
+        order[a.state] - order[b.state] ||
+        key(a.uri).localeCompare(key(b.uri))
     );
     for (const file of this.stats.keys()) if (!this.tree.rows.has(file)) this.stats.delete(file);
     const files = this.rows.map((row, id) => ({
       id,
+      checked: this.tree.selected.has(key(row.uri)),
       name: path.basename(key(row.uri)),
       category: changeKind(row),
       path: v.workspace.asRelativePath(row.uri, true).split(path.sep).join('/'),
@@ -232,6 +260,7 @@ export class Overview implements v.Disposable {
     this.selected = this.rows.length ? key(this.rows[selected].uri) : undefined;
     this.send({
       kind: 'files',
+      recent: this.tree.recent,
       version,
       files,
       categories,

@@ -24,6 +24,7 @@ let files = [],
   onlyPending = false;
 let batchIds = [],
   batchBusy = false;
+let checkedIds = [];
 let previousPath = '',
   previousStamp = '';
 const stats = new Map(),
@@ -78,12 +79,17 @@ function updateBadge(id) {
 function batchButtons() {
   const button = byId('acceptAll');
   const filtered = !!ui.query.value.trim();
-  button.disabled = batchBusy || !batchIds.length;
+  button.disabled = batchBusy || (!batchIds.length && !checkedIds.length);
   button.textContent = batchBusy
     ? '正在处理…'
-    : (filtered ? '确认匹配项' : '一键确认全部') + ' (' + batchIds.length + ')';
+    : checkedIds.length
+      ? '确认选中 (' + checkedIds.length + ')'
+      : (filtered ? '确认匹配项' : '一键确认全部') + ' (' + batchIds.length + ')';
   button.title = filtered ? '仅确认当前搜索结果中的待审文件' : '确认全部待审的新增、修改和删除，不暂存或提交';
   byId('undo').disabled = batchBusy;
+  if (checkedIds.length) button.title = '确认所有已勾选的文件（包括搜索范围外的勾选项）';
+  byId('rejectSelected').hidden = !checkedIds.length;
+  byId('rejectSelected').disabled = batchBusy;
 }
 
 function select(id) {
@@ -108,6 +114,7 @@ function renderList() {
     (f) => (!onlyPending || f.state === 'pending') && f.path.toLowerCase().includes(input)
   );
   batchIds = list.filter((f) => f.state === 'pending').map((f) => f.id);
+  checkedIds = files.filter((f) => f.checked && f.state === 'pending').map((f) => f.id);
   batchButtons();
   byId('all').setAttribute('aria-pressed', String(!onlyPending));
   byId('pending').setAttribute('aria-pressed', String(onlyPending));
@@ -144,7 +151,17 @@ function renderList() {
         updateBadge(f.id);
       }
       el.append(name, meta);
-      fragment.append(el);
+      const wrap = make('div', 'pick-file');
+      if (f.state === 'pending') {
+        const input = make('input');
+        input.type = 'checkbox';
+        input.checked = !!f.checked;
+        input.setAttribute('aria-label', '勾选 ' + f.path);
+        input.addEventListener('change', () => post('selectFile', { id: f.id }));
+        wrap.append(input);
+      }
+      wrap.append(el);
+      fragment.append(wrap);
     }
   }
   if (!list.length) fragment.append(make('p', 'empty', input ? '没有匹配的文件' : '暂无待审文件'));
@@ -261,11 +278,21 @@ function display(data) {
 }
 
 byId('refresh').onclick = () => post('refresh');
-byId('acceptAll').onclick = () => {
-  if (batchBusy || !batchIds.length) return;
+byId('sort').onclick = () => post('sort');
+byId('selectAll').onclick = () => post('checkList', { ids: batchIds });
+byId('selectNone').onclick = () => post('checkList', { ids: [] });
+byId('invert').onclick = () => post('checkList', { ids: batchIds.filter((id) => !checkedIds.includes(id)) });
+byId('rejectSelected').onclick = () => {
+  if (batchBusy || !checkedIds.length) return;
   batchBusy = true;
   batchButtons();
-  post('acceptAll', { ids: batchIds });
+  post('rejectSelected');
+};
+byId('acceptAll').onclick = () => {
+  if (batchBusy || (!batchIds.length && !checkedIds.length)) return;
+  batchBusy = true;
+  batchButtons();
+  post('acceptAll', { ids: checkedIds.length ? checkedIds : batchIds });
 };
 byId('undo').onclick = () => {
   if (batchBusy) return;
@@ -303,6 +330,7 @@ window.addEventListener('message', ({ data }) => {
     version = data.version;
     files = data.files;
     categories = data.categories;
+    byId('sort').textContent = data.recent ? '按名称' : '最近修改';
     selected = data.selected;
     stats.clear();
     byId('undo').hidden = !data.canUndo;

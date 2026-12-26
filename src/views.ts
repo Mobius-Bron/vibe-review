@@ -4,6 +4,7 @@ import { changes, key, docFor, Store, type FileRow, type Snapshot } from './stor
 import { label, lineOf, plain, type Block } from './review';
 import { countLabel } from './presentation';
 import { groupFiles, type ChangeKind } from './groups';
+import { inlineScheme } from './inline';
 
 const scheme = 'vibe-review';
 export function virtual(uri: v.Uri, role: string) {
@@ -20,7 +21,7 @@ export function activeReview() {
 export function currentFile(uri?: v.Uri) {
   const target = uri ?? activeReview() ?? v.window.activeTextEditor?.document.uri;
   if (!target) throw new Error('请先打开要审查的文件。');
-  return target.scheme === scheme ? fileUri(target) : target;
+  return target.scheme === scheme || target.scheme === inlineScheme ? fileUri(target) : target;
 }
 
 export interface Target {
@@ -46,12 +47,19 @@ interface Info {
   kind: 'info';
   message: string;
 }
+interface Directory {
+  kind: 'directory';
+  name: string;
+  path: string;
+  files: FileRow[];
+  children: (FileRow | Directory)[];
+}
 interface Summary {
   kind: 'summary';
   total: number;
   pending: number;
 }
-export type ReviewNode = FileRow | Hunk | Group | Info | Summary;
+export type ReviewNode = FileRow | Hunk | Group | Info | Summary | Directory;
 
 function action(name: string, title: string, ...args: unknown[]): v.Command {
   return { command: 'vibeReview.' + name, title, arguments: args };
@@ -80,6 +88,72 @@ export class ReviewTree implements v.TreeDataProvider<ReviewNode> {
   rows = new Map<string, FileRow>();
   onlyPending = false;
   private groups: Group[] = [];
+  readonly selected = new Set<string>();
+  private parents = new Map<ReviewNode, ReviewNode>();
+  private roots: (Directory | FileRow)[] = [];
+  treeLayout = false;
+  recent = false;
+  get visibleFiles() {
+    return [...this.rows.values()].filter((f) => !this.onlyPending || f.state === 'pending');
+  }
+  get chosen() {
+    return [...this.rows.values()].filter((f) => f.state === 'pending' && this.selected.has(key(f.uri)));
+  }
+
+  check(nodes: readonly ReviewNode[], checked: boolean) {
+    for (const node of nodes) {
+      const files = node.kind === 'file' ? [node] : 'files' in node ? node.files : [];
+      for (const row of files) {
+        if (row.state !== 'pending') continue;
+        if (checked) this.selected.add(key(row.uri));
+        else this.selected.delete(key(row.uri));
+      }
+    }
+  }
+  private checkbox(item: v.TreeItem, files: FileRow[]) {
+    const pending = files.filter((f) => f.state === 'pending');
+    if (pending.length)
+      item.checkboxState = pending.every((f) => this.selected.has(key(f.uri)))
+        ? v.TreeItemCheckboxState.Checked
+        : v.TreeItemCheckboxState.Unchecked;
+  }
+
+  private directories(files: FileRow[]) {
+    this.roots = [];
+    this.parents.clear();
+    const dirs = new Map<string, Directory>();
+    for (const file of files) {
+      let children = this.roots,
+        parent: Directory | undefined,
+        full = '';
+      const parts = v.workspace.asRelativePath(file.uri).split(/[\\/]/);
+      parts.pop();
+      for (const name of parts) {
+        full += '/' + name;
+        let dir = dirs.get(full);
+        if (!dir) {
+          dir = { kind: 'directory', name, path: full, files: [], children: [] };
+          dirs.set(full, dir);
+          children.push(dir);
+          if (parent) this.parents.set(dir, parent);
+        }
+        dir.files.push(file);
+        parent = dir;
+        children = dir.children;
+      }
+      children.push(file);
+      if (parent) this.parents.set(file, parent);
+    }
+    if (!this.recent) {
+      const sort = (a: Directory | FileRow, b: Directory | FileRow) =>
+        Number(a.kind === 'file') - Number(b.kind === 'file') ||
+        (a.kind === 'directory' ? a.name : path.basename(key(a.uri))).localeCompare(
+          b.kind === 'directory' ? b.name : path.basename(key(b.uri))
+        );
+      this.roots.sort(sort);
+      for (const dir of dirs.values()) dir.children.sort(sort);
+    }
+  }
   constructor(readonly store: Store) {}
 
   // The Explorer list has leaf files, so normal clicks always open a source editor.
@@ -98,14 +172,17 @@ export class ReviewTree implements v.TreeDataProvider<ReviewNode> {
   };
 
   setRows(rows: Map<string, FileRow>) {
-    this.rows = rows;
+    for (const file of this.selected) if (rows.get(file)?.state !== 'pending') this.selected.delete(file);
     const files = [...rows.values()].sort(
       (a, b) =>
+        (this.recent ? (b.modified ?? 0) - (a.modified ?? 0) : 0) ||
         Number(b.state === 'pending') - Number(a.state === 'pending') ||
         Number(b.dirty) - Number(a.dirty) ||
         path.basename(key(a.uri)).localeCompare(path.basename(key(b.uri)), undefined, { numeric: true }) ||
         key(a.uri).localeCompare(key(b.uri))
     );
+    this.rows = new Map(files.map((f) => [key(f.uri), f]));
+    this.directories(this.treeLayout ? this.visibleFiles : []);
     this.groups = groupFiles(files, this.onlyPending).map(({ kind, ...group }) => ({
       ...group,
       kind: 'group',
@@ -116,11 +193,21 @@ export class ReviewTree implements v.TreeDataProvider<ReviewNode> {
 
   getParent(node: ReviewNode) {
     if (node.kind === 'hunk') return this.rows.get(key(node.uri));
+    if (this.treeLayout) return this.parents.get(node);
     if (node.kind === 'file') return this.groups.find((g) => g.files.includes(node));
     return undefined;
   }
 
   getTreeItem(node: ReviewNode): v.TreeItem {
+    if (node.kind === 'directory') {
+      const item = new v.TreeItem(node.name, v.TreeItemCollapsibleState.Expanded);
+      item.id = 'dir:' + node.path;
+      item.iconPath = v.ThemeIcon.Folder;
+      item.description = node.files.length + ' 文件 · ' + countLabel(node.files);
+      if (node.files.some((f) => f.state === 'pending')) item.contextValue = 'pendingGroup';
+      this.checkbox(item, node.files);
+      return item;
+    }
     if (node.kind === 'summary') {
       const item = new v.TreeItem('改动总览');
       item.id = 'overview';
@@ -141,6 +228,7 @@ export class ReviewTree implements v.TreeDataProvider<ReviewNode> {
         v.TreeItemCollapsibleState.Expanded
       );
       item.id = 'group:' + node.category;
+      this.checkbox(item, node.files);
       if (node.pending) item.contextValue = 'pendingGroup';
       item.description = countLabel(node.files);
       item.iconPath = new v.ThemeIcon(node.icon, new v.ThemeColor(node.color));
@@ -177,7 +265,9 @@ export class ReviewTree implements v.TreeDataProvider<ReviewNode> {
       pending ? v.TreeItemCollapsibleState.Collapsed : v.TreeItemCollapsibleState.None
     );
     item.id = 'file:' + key(node.uri);
-    item.description = description(node);
+    this.checkbox(item, [node]);
+    item.description =
+      (this.treeLayout ? (node.missing ? 'D ' : node.fresh ? 'A ' : 'M ') : '') + description(node);
     item.contextValue = node.state + (node.missing ? 'Deleted' : '');
     item.iconPath = v.ThemeIcon.File;
     item.tooltip =
@@ -199,8 +289,9 @@ export class ReviewTree implements v.TreeDataProvider<ReviewNode> {
       const summary: Summary = { kind: 'summary', total: this.rows.size, pending };
       if (this.onlyPending && !pending)
         return [summary, { kind: 'info', message: '待审已清空，点击上方筛选按钮显示全部文件。' }];
-      return [summary, ...this.groups];
+      return [summary, ...(this.treeLayout ? this.roots : this.groups)];
     }
+    if (node.kind === 'directory') return node.children;
     if (node.kind === 'group') return node.files;
     if (node.kind !== 'file' || node.state !== 'pending') return [];
     try {
@@ -358,7 +449,7 @@ export class Editors implements v.CodeLensProvider, v.TextDocumentContentProvide
         const accept = s.current === null ? '确认删除' : '确认';
         const reject = s.current === null ? '恢复文件' : s.base === null ? '打回新增文件' : '打回';
         result.push(
-          new v.CodeLens(range, action('open', '$(diff) ' + count, target)),
+          new v.CodeLens(range, action('inline', '$(diff-single) 行内对比 ' + count, target)),
           new v.CodeLens(range, action('accept', '$(check) ' + accept, target)),
           new v.CodeLens(range, action('reject', '$(discard) ' + reject, target))
         );

@@ -263,6 +263,33 @@ input::placeholder {
 .modified-group {
   color: var(--vscode-gitDecoration-modifiedResourceForeground, var(--fg));
 }
+.choose {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  margin-top: 8px;
+}
+.choose button {
+  font-size: 11px;
+  padding: 3px 5px;
+}
+.pick-file {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+.pick-file input[type='checkbox'] {
+  width: 14px;
+  height: 14px;
+  margin: 0 0 0 9px;
+  accent-color: var(--vscode-focusBorder);
+  flex-shrink: 0;
+  cursor: pointer;
+}
+.pick-file .file {
+  flex: 1;
+  min-width: 0;
+}
 .file {
   display: block;
   width: 100%;
@@ -454,6 +481,7 @@ code {
   }
   .filters {
     display: flex;
+    flex-wrap: wrap;
     gap: 12px;
     align-items: center;
     padding: 4px 10px;

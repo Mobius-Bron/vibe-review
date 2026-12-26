@@ -100,8 +100,14 @@ interface Undo {
   previous?: Anchor;
   next: Anchor;
 }
+export interface ReviewState {
+  started: boolean;
+  anchors: [string, Anchor][];
+  history: Array<Array<{ key: string; previous?: Anchor }>>;
+}
 
 export class Session {
+  revision = 0;
   readonly anchors = new Map<string, Anchor>();
   private history: Undo[][] = [];
   get canUndo() {
@@ -109,7 +115,36 @@ export class Session {
   }
   started = false;
 
+  serialize(): ReviewState {
+    return {
+      started: this.started,
+      anchors: [...this.anchors],
+      history: this.history.map((group) => group.map(({ key, previous }) => ({ key, previous }))),
+    };
+  }
+
+  load(state?: ReviewState) {
+    this.reset();
+    if (!state) return;
+    const scan = new Map(state.anchors);
+    this.checkSize(scan);
+    this.started = state.started;
+    for (const [key, item] of scan) this.anchors.set(key, item);
+    for (const group of [...state.history].reverse()) {
+      const restored: Undo[] = [];
+      for (const { key, previous } of group) {
+        const next = scan.get(key);
+        if (!next) continue;
+        restored.push({ key, previous, next });
+        if (previous) scan.set(key, previous);
+        else scan.delete(key);
+      }
+      if (restored.length) this.history.unshift(restored);
+    }
+  }
+
   reset() {
+    this.revision++;
     this.anchors.clear();
     this.history = [];
     this.started = false;
@@ -123,6 +158,8 @@ export class Session {
   }
 
   forget(key: string) {
+    if (!this.anchors.has(key)) return;
+    this.revision++;
     this.anchors.delete(key);
     this.history = this.history
       .map((group) => group.filter((x) => x.key !== key))
@@ -143,6 +180,7 @@ export class Session {
       merged.set(key, next);
     }
     this.checkSize(merged);
+    this.revision++;
     for (const { key, next } of group) this.anchors.set(key, next);
     this.history.push(group);
     // Large batches must not multiply the snapshot memory limit by 30.
@@ -158,6 +196,7 @@ export class Session {
 
   undo() {
     const group = this.history.pop() ?? [];
+    if (group.length) this.revision++;
     const restored: string[] = [];
     for (const { key, previous, next } of group) {
       if (this.anchors.get(key) !== next) continue;

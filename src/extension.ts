@@ -16,6 +16,8 @@ import {
 import { activeReview, currentFile, Editors, ReviewTree, type ReviewNode } from './views';
 import { Highlights } from './highlights';
 import { Overview } from './overview';
+import { History, type HistoryNode } from './history';
+import { Inline, inlineScheme } from './inline';
 
 type Argument = v.Uri | { uri: v.Uri; stamp?: string; index?: number } | undefined;
 
@@ -55,6 +57,9 @@ function findBlock(s: Snapshot, index?: number) {
 }
 
 class Workbench {
+  readonly history: History;
+  private readonly inline: Inline;
+  private scope = '';
   private readonly store: Store;
   private readonly tree: ReviewTree;
   private readonly editors: Editors;
@@ -73,6 +78,8 @@ class Workbench {
 
   constructor(context: v.ExtensionContext, api: ReturnType<GitExtension['getAPI']>) {
     this.store = new Store(api);
+    this.history = new History(context, this.store);
+    this.inline = new Inline(this.store, context);
     this.tree = new ReviewTree(this.store);
     this.editors = new Editors(this.store, this.tree);
     this.editors.install(context);
@@ -80,13 +87,32 @@ class Workbench {
     this.overview = new Overview(context.extensionUri, this.store, this.tree);
     this.view = v.window.createTreeView('vibeReview.files', {
       treeDataProvider: this.tree,
+      canSelectMany: true,
+      manageCheckboxStateManually: true,
       showCollapseAll: true,
     });
     this.explorer = v.window.createTreeView('vibeReview.explorer', {
       treeDataProvider: this.tree.explorerProvider,
+      canSelectMany: true,
+      manageCheckboxStateManually: true,
       showCollapseAll: true,
     });
     this.status.command = 'vibeReview.show';
+    for (const view of [this.view, this.explorer]) {
+      context.subscriptions.push(
+        view.onDidChangeCheckboxState((e) => {
+          for (const [node, state] of e.items)
+            this.tree.check([node], state === v.TreeItemCheckboxState.Checked);
+          this.selectionChanged();
+        }),
+        view.onDidChangeSelection((e) => {
+          if (e.selection.length < 2) return;
+          this.tree.selected.clear();
+          this.tree.check(e.selection, true);
+          this.selectionChanged();
+        })
+      );
+    }
     this.status.name = 'Vibe Review · 侧栏文件列表';
     const attach = (repo: Repository) => {
       this.repos.get(repo)?.dispose();
@@ -106,6 +132,8 @@ class Workbench {
     });
     const contextChanged = () => {
       const review = activeReview();
+      const inline = v.window.activeTextEditor?.document.uri.scheme === inlineScheme;
+      void v.commands.executeCommand('setContext', 'vibeReview.inInline', inline);
       for (const b of buttons) {
         if (review && this.tree.rows.get(key(review))?.state === 'pending') b.show();
         else b.hide();
@@ -134,11 +162,11 @@ class Workbench {
         this.reloadTimers.delete(repo);
         this.repos.get(repo)?.dispose();
         this.repos.delete(repo);
-        for (const file of this.store.session.anchors.keys())
-          if (!api.getRepository(v.Uri.file(file))) this.store.session.forget(file);
+        // Closing a repository during host shutdown must not erase persisted decisions.
         this.schedule(true);
       }),
       v.workspace.onDidChangeTextDocument((e) => {
+        if (e.document.uri.scheme === 'file' && e.contentChanges.length) this.store.touch(e.document.uri);
         if (e.document.uri.scheme === 'file') this.schedule();
         if (e.contentChanges.length && !e.document.isDirty) this.afterDiskChange(e.document.uri);
         if (e.document.uri.scheme === 'vibe-review' && e.document.uri.query === 'base')
@@ -155,7 +183,10 @@ class Workbench {
       }),
       v.workspace.onDidChangeWorkspaceFolders(() => this.schedule(true)),
       v.workspace.onDidChangeConfiguration((e) => {
-        if (e.affectsConfiguration('vibeReview')) this.schedule();
+        if (e.affectsConfiguration('vibeReview')) {
+          this.store.preferences.reset();
+          this.schedule(true);
+        }
       }),
       v.window.tabGroups.onDidChangeTabs(contextChanged),
       v.window.tabGroups.onDidChangeTabGroups(contextChanged),
@@ -174,18 +205,27 @@ class Workbench {
           }
           if (exclusive) this.busy = true;
           try {
+            if (exclusive) await this.history.sync();
             return await run(arg, line);
           } catch (e) {
             void v.window.showWarningMessage('Vibe Review · ' + (e instanceof Error ? e.message : String(e)));
             this.schedule(true);
             return false;
           } finally {
-            if (exclusive) this.busy = false;
+            if (exclusive) {
+              try {
+                await this.history.persist();
+              } catch (e) {
+                void v.window.showErrorMessage('审查记录保存失败 · ' + String(e));
+              }
+              this.busy = false;
+            }
           }
         })
       );
     };
     command('show', async () => {
+      if (!this.tree.rows.size) await this.render();
       const uri = activeReview() ?? v.window.activeTextEditor?.document.uri;
       await v.commands.executeCommand('vibeReview.explorer.focus');
       await this.countFiles();
@@ -207,6 +247,11 @@ class Workbench {
       const groups = (await this.tree.getChildren()).filter((n) => n.kind === 'group');
       return {
         visible: this.explorer.visible,
+        selected: this.tree.chosen.length,
+        files: this.tree.visibleFiles.map((f) => v.workspace.asRelativePath(f.uri)),
+        roots: (await this.tree.getChildren()).filter((n) => n.kind === 'directory').map((n) => n.name),
+        tree: this.tree.treeLayout,
+        recent: this.tree.recent,
         groups: Object.fromEntries(groups.map((g) => [g.category, g.files.length])),
         lineCounts: Object.fromEntries(groups.map((g) => [g.category, this.tree.getTreeItem(g).description])),
       };
@@ -219,6 +264,125 @@ class Workbench {
     };
     command('pendingOnly', () => filter(true));
     command('allFiles', () => filter(false));
+    command('toggleTree', async () => {
+      this.tree.treeLayout = !this.tree.treeLayout;
+      await this.history.saveLayout(this.tree.treeLayout, this.tree.recent);
+      await this.render();
+      return this.tree.treeLayout;
+    });
+    command('toggleSort', async () => {
+      this.tree.recent = !this.tree.recent;
+      await this.history.saveLayout(this.tree.treeLayout, this.tree.recent);
+      await this.render();
+      this.notice(this.tree.recent ? '按最近修改排序' : '按名称排序');
+      return this.tree.recent;
+    });
+    command('ignore', async (arg) => {
+      await this.store.preferences.exclude(target(arg).uri);
+      await this.render();
+    });
+    command('ignoreRules', () =>
+      v.commands.executeCommand('workbench.action.openSettings', 'vibeReview.ignore')
+    );
+    command('openAll', async () => {
+      if (!this.tree.rows.size) await this.render();
+      const files = this.tree.visibleFiles;
+      let count = 0;
+      for (const row of files) {
+        try {
+          await this.editors.source(row.uri);
+          count++;
+        } catch {
+          continue;
+        }
+      }
+      this.notice('已打开 ' + count + ' / ' + files.length + ' 个改动文件');
+      return count;
+    });
+    command('closeOthers', () => this.closeOthers());
+    command('selectAll', () => {
+      this.tree.check(this.tree.visibleFiles, true);
+      return this.selectionChanged();
+    });
+    command('selectNone', () => {
+      this.tree.selected.clear();
+      return this.selectionChanged();
+    });
+    command('invert', () => {
+      for (const row of this.tree.visibleFiles) this.tree.check([row], !this.tree.selected.has(key(row.uri)));
+      return this.selectionChanged();
+    });
+    command('selectFile', (arg) => {
+      const file = key(target(arg).uri),
+        row = this.tree.rows.get(file);
+      if (row) this.tree.check([row], !this.tree.selected.has(file));
+      return this.selectionChanged();
+    });
+    command('setSelection', (arg) => {
+      if (!Array.isArray(arg)) return;
+      const selected = new Set(arg.filter((x) => x instanceof v.Uri).map(key));
+      this.tree.selected.clear();
+      this.tree.check(
+        this.tree.visibleFiles.filter((f) => selected.has(key(f.uri))),
+        true
+      );
+      return this.selectionChanged();
+    });
+    command('acceptSelected', () => this.acceptAll({ files: this.tree.chosen }), true);
+    command(
+      'rejectSelected',
+      async () => {
+        const n = await this.history.rejectSelected(this.tree.chosen);
+        await this.render();
+        return n;
+      },
+      true
+    );
+    command('history', async () => {
+      await this.history.sync();
+      await v.commands.executeCommand('vibeReview.history.focus');
+      return this.history.summary();
+    });
+    command(
+      'snapshot',
+      (arg) =>
+        this.history.create(
+          typeof arg === 'string' ? arg : undefined,
+          typeof arg === 'string' ? '' : undefined
+        ),
+      true
+    );
+    command('snapshotDiff', (arg) => this.history.open(arg as unknown as HistoryNode));
+    command('annotateSnapshot', (arg) => this.history.annotate(arg as unknown as HistoryNode), true);
+    command('compareSnapshots', () => this.history.compare());
+    for (const side of ['before', 'after'] as const)
+      command(
+        side === 'before' ? 'revertSnapshot' : 'restoreSnapshot',
+        async (arg) => {
+          const n = await this.history.restore(arg as unknown as HistoryNode, side);
+          await this.render();
+          return n;
+        },
+        true
+      );
+    command('inline', async (arg) => {
+      const { uri, index, stamp } = target(arg);
+      const s = await this.store.snapshot(uri, true);
+      assertFresh(s, stamp);
+      await this.inline.open(s, index);
+    });
+    command('fold', (arg) => {
+      const { uri, index, stamp } = target(arg);
+      return this.inline.fold(uri, index, stamp);
+    });
+    command('editSource', () => {
+      const t = this.inline.target();
+      if (t) return this.editors.source(t.uri, t.line);
+    });
+    command('toggleHighlights', async () => {
+      const config = v.workspace.getConfiguration('vibeReview');
+      await config.update('highlights', !config.get('highlights', true), v.ConfigurationTarget.Workspace);
+    });
     command('overview', async () => {
       const initial = activeReview() ?? v.window.activeTextEditor?.document.uri;
       if (!this.tree.rows.size) await this.render();
@@ -265,8 +429,8 @@ class Workbench {
           (arg) => this.decide(arg, accept, whole),
           true
         );
-    command('next', () => this.navigate(1));
-    command('prev', () => this.navigate(-1));
+    command('next', (arg) => this.navigate(1, arg));
+    command('prev', (arg) => this.navigate(-1, arg));
     this.schedule();
   }
 
@@ -274,8 +438,44 @@ class Workbench {
     v.window.setStatusBarMessage('$(checklist) ' + text, 4000);
   }
 
+  private selectionChanged() {
+    this.tree.didChange.fire();
+    this.updateTitles();
+    this.overview.update();
+    return this.tree.chosen.length;
+  }
+
+  private async closeOthers() {
+    if (!this.tree.rows.size) await this.render();
+    const keep = this.tree.rows;
+    if (!keep.size) {
+      this.notice('当前没有改动文件，已保留所有标签页。');
+      return 0;
+    }
+    const tabs = v.window.tabGroups.all
+      .flatMap((g) => g.tabs)
+      .filter((tab) => {
+        if (tab.isDirty || tab.isPinned) return false;
+        const uri =
+          tab.input instanceof v.TabInputText
+            ? tab.input.uri
+            : tab.input instanceof v.TabInputTextDiff
+              ? tab.input.modified
+              : undefined;
+        return (
+          !!uri &&
+          ['file', 'vibe-review', inlineScheme].includes(uri.scheme) &&
+          !keep.has(key(uri)) &&
+          !docFor(uri)?.isDirty
+        );
+      });
+    if (tabs.length) await v.window.tabGroups.close(tabs, true);
+    return tabs.length;
+  }
+
   private schedule(git = false) {
     if (git) this.store.invalidate();
+    if (git) this.history.schedule();
     clearTimeout(this.timer);
     this.timer = setTimeout(() => void this.render().catch((e) => console.error('Vibe Review', e)), 250);
   }
@@ -297,6 +497,14 @@ class Workbench {
 
   private async render() {
     const id = ++this.generation;
+    await this.history.sync();
+    if (this.scope !== this.store.scope()) {
+      this.tree.selected.clear();
+      this.scope = this.store.scope();
+      const options = await this.history.layout();
+      this.tree.treeLayout = options.tree;
+      this.tree.recent = options.recent;
+    }
     const rows = await this.store.rows();
     if (id !== this.generation || this.disposed) return;
     this.tree.setRows(rows);
@@ -304,6 +512,8 @@ class Workbench {
     this.editors.lenses.fire();
     this.updateTitles();
     this.overview.update();
+    await this.history.persist();
+    await this.inline.sync();
     await this.editors.syncOpen();
     if (id === this.generation && !this.disposed) await this.highlights.paint(this.tree.rows);
   }
@@ -333,6 +543,11 @@ class Workbench {
     this.explorer.description = active
       ? (this.tree.onlyPending ? '仅待审 ' : '') + total + '/' + rows.size
       : undefined;
+    const selected = this.tree.chosen.length;
+    if (selected) this.explorer.description = this.view.description = '已选 ' + selected + ' / ' + total;
+    void v.commands.executeCommand('setContext', 'vibeReview.selected', selected > 0);
+    void v.commands.executeCommand('setContext', 'vibeReview.treeLayout', this.tree.treeLayout);
+    void v.commands.executeCommand('setContext', 'vibeReview.recent', this.tree.recent);
     this.view.badge = total ? { value: total, tooltip: total + ' 个文件待审' } : undefined;
     this.status.text = '$(diff-multiple) ' + rows.size + ' 文件 · ' + total + ' 待审';
     this.status.tooltip = '在资源管理器中显示改动文件 · 共 ' + rows.size + ' 个文件，' + total + ' 个待审';
@@ -343,7 +558,7 @@ class Workbench {
     void v.commands.executeCommand('setContext', 'vibeReview.canUndo', this.store.session.canUndo);
   }
 
-  private async acceptAll(arg: Argument, group = false) {
+  private async acceptAll(arg: Argument | { files: FileRow[] }, group = false) {
     const subset =
       arg && typeof arg === 'object' && 'files' in arg
         ? (arg as { files: FileRow[]; expected?: Map<string, string> })
@@ -404,9 +619,21 @@ class Workbench {
     this.schedule();
   }
 
-  private async navigate(direction: number) {
+  private async navigate(direction: number, arg?: Argument) {
     const uri = currentFile();
     const s = await this.store.snapshot(uri, true);
+    const inline = this.inline.target();
+    if (inline) {
+      const t = arg && 'uri' in arg ? arg : inline;
+      assertFresh(s, t.stamp);
+      const parts = changes(s);
+      if (parts.length)
+        this.inline.advance(
+          uri,
+          ((t.index ?? (direction > 0 ? -1 : 0)) + direction + parts.length) % parts.length
+        );
+      return;
+    }
     const { line, first } = cursorSide(s);
     const parts = changes(s);
     const candidates = parts.map((b, index) => ({ line: first(b), index }));
@@ -427,7 +654,11 @@ class Workbench {
   }
 
   private async decide(arg: Argument, accept: boolean, whole: boolean) {
-    const { uri, stamp, index } = target(arg);
+    const inline = this.inline.target();
+    const { uri, stamp, index } = target(
+      inline && (!arg || !('uri' in arg)) && (!arg || arg.scheme === inlineScheme) ? inline : arg
+    );
+    if (inline && index === undefined && !whole) throw new Error('请将光标放在红绿改动行上。');
     const file = key(uri);
     const current = activeReview();
     const onReview = current && key(current) === file;
@@ -442,6 +673,7 @@ class Workbench {
       this.notice('已确认' + (whole ? '整个文件' : '此处改动') + ' · ' + basename(file));
     } else if (!(await this.reject(s, block))) return false;
     await this.render();
+    if (inline && index !== undefined) this.inline.advance(uri, index);
     return true;
   }
 
@@ -482,7 +714,11 @@ class Workbench {
     }
 
     const doc = docFor(uri) ?? (await v.workspace.openTextDocument(uri));
-    if (!this.overview.active && !v.window.visibleTextEditors.some((editor) => editor.document === doc))
+    if (
+      !this.overview.active &&
+      !this.inline.target() &&
+      !v.window.visibleTextEditors.some((editor) => editor.document === doc)
+    )
       await v.window.showTextDocument(doc, { preview: false });
     const now = await this.store.snapshot(uri, true);
     assertFresh(now, s.stamp);
@@ -509,9 +745,14 @@ class Workbench {
   }
 }
 
+let activeWorkbench: Workbench | undefined;
+export async function deactivate() {
+  await activeWorkbench?.history.flush();
+}
 export async function activate(context: v.ExtensionContext) {
   const git = v.extensions.getExtension<GitExtension>('vscode.git');
   if (!git) throw new Error('请启用 VS Code 内置 Git 扩展。');
   const api = (await git.activate()).getAPI(1);
-  new Workbench(context, api);
+  activeWorkbench = new Workbench(context, api);
+  await activeWorkbench.history.sync();
 }
