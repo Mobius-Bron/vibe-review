@@ -7,6 +7,54 @@ import * as path from 'node:path';
 import { Session, advance, blocks, lineOf, oldLines, plain, same, withStyle, lines } from '../src/review';
 import { chunks, totals, removedPreview, fileCounts, countLabel } from '../src/presentation';
 import { parseNumstat } from '../src/git';
+import { isBinaryPath, supportsBytes, limit } from '../src/content';
+
+test('skip UE packages and binary images, keep editable project and shader sources', () => {
+  for (const file of [
+    'BP_主角.UASSET',
+    'Level.umap',
+    'mesh.uexp',
+    'x.ubulk',
+    'x.uptnl',
+    'chunk.ucas',
+    'chunk.utoc',
+    'logo.PNG',
+    'x.jpeg',
+    'x.webp',
+    'icon.ico',
+    'x.exr',
+    'Albedo.tga',
+  ])
+    assert.ok(isBinaryPath(file), file);
+  for (const file of [
+    'Game.uproject',
+    'Plugin.uplugin',
+    'Shader.ush',
+    'Shader.usf',
+    'A.cpp',
+    'A.h',
+    'Build.cs',
+    'Default.ini',
+    'Logo.svg',
+    'README',
+    'example.png.txt',
+  ])
+    assert.ok(!isBinaryPath(file), file);
+});
+
+test('detect unexpected binary content without relying on a filename or NUL in the prefix', () => {
+  for (const data of [
+    Buffer.from([1, 2, 3]),
+    Buffer.from([255, 254, 130]),
+    Buffer.from('x'.repeat(15000) + '\0'),
+    Buffer.from('GIF89a'),
+    Buffer.from('version https://git-lfs.github.com/spec/v1\noid sha256:123\n'),
+    Buffer.alloc(limit + 1, 65),
+  ])
+    assert.ok(!supportsBytes(data));
+  for (const text of ['', '\t中文😀\r\n', '<svg/>', '\uFEFF# 测试\n', '{}', 'contains the word binary'])
+    assert.ok(supportsBytes(Buffer.from(text)));
+});
 
 test('whole-file totals count logical lines and preserve blank lines without a phantom last line', () => {
   for (const [text, expected] of [
@@ -286,6 +334,53 @@ test('Git index differs from HEAD, literal Chinese paths, ignored files and rest
     await assert.rejects(restoreMissing(dir, file, 'would clobber'));
     assert.equal(await readDisk(dir, file), saved);
     assert.equal((await repo.version(file)).id, staged.id);
+    const samples = new Map<string, Buffer>([
+      ['gone.unknown', Buffer.from('x'.repeat(16000) + '\0')],
+      ['staged-deletion', Buffer.from([0xfe, 0x80])],
+      ['text-over-binary', Buffer.from([0, 11, 1])],
+      ['big.raw', Buffer.alloc(limit + 1, 32)],
+      ['index-only', Buffer.from('text\n')],
+      ['zero.txt', Buffer.alloc(0)],
+      ['tracked.opaque', Buffer.from('printable bytes')],
+      ['binary-pointer', Buffer.from('version https://git-lfs.github.com/spec/v1\n')],
+      ['中文 [10].cpp', Buffer.from('int v = 1;\n')],
+    ]);
+    await fs.writeFile(path.join(dir, '.gitattributes'), '*.opaque binary\n*.special filter=lfs\n');
+    for (const [name, bytes] of samples) await fs.writeFile(path.join(dir, name), bytes);
+    git('add', '.');
+    git(
+      '-c',
+      'user.name=Local Test',
+      '-c',
+      'user.email=test@example.invalid',
+      '-c',
+      'commit.gpgSign=false',
+      'commit',
+      '-qm',
+      'assets'
+    );
+    await fs.unlink(path.join(dir, 'gone.unknown'));
+    await fs.unlink(path.join(dir, 'staged-deletion'));
+    await fs.writeFile(path.join(dir, 'text-over-binary'), 'now text\n');
+    await fs.writeFile(path.join(dir, 'index-only'), Buffer.from([1, 2, 0, 3]));
+    git('add', '--', 'staged-deletion', 'index-only', 'text-over-binary');
+    await fs.writeFile(path.join(dir, 'index-only'), 'changed back to text\n');
+    const files = [...samples.keys(), 'new.special', 'new.txt'].map((n) => path.join(dir, n));
+    const unsupported = await repo.excludedFiles(files, new Set(files));
+    assert.deepEqual(
+      [...unsupported].map((n) => path.basename(n)).sort(),
+      [
+        'gone.unknown',
+        'staged-deletion',
+        'text-over-binary',
+        'big.raw',
+        'index-only',
+        'tracked.opaque',
+        'binary-pointer',
+        'new.special',
+      ].sort()
+    );
+    assert.deepEqual(await repo.excludedFiles(files, new Set(files)), unsupported);
   } finally {
     if (path.dirname(dir) === folder && path.basename(dir).startsWith('probe-'))
       await fs.rm(dir, { recursive: true, force: true });

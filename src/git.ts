@@ -1,4 +1,5 @@
-import { isUtf8 } from 'node:buffer';
+import { decode, limit, tooLarge, UnsupportedContent, supportsBytes } from './content';
+export { decode, tooLarge } from './content';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import * as path from 'node:path';
@@ -7,9 +8,7 @@ import { createHash } from 'node:crypto';
 import type { Anchor, Content } from './review';
 
 const execute = promisify(execFile);
-const limit = 1024 * 1024;
 export const changed = '文件或 Git 暂存区已更新，请重新查看差异后操作。';
-export const tooLarge = '文件超过 1 MiB，请使用 VS Code 源代码管理查看。';
 export interface LineCounts {
   added: number;
   removed: number;
@@ -27,16 +26,6 @@ export function parseNumstat(output: string) {
     );
   }
   return counts;
-}
-
-export function decode(data: Buffer) {
-  if (data.length > limit) throw new Error(tooLarge);
-  if (data.includes(0) || !isUtf8(data)) throw new Error('仅支持 UTF-8 文本，已跳过二进制文件或其他编码。');
-  const value = data.toString('utf8');
-  if (/^version https:\/\/git-lfs\.github\.com\/spec\/v1\r?\n/.test(value))
-    throw new Error('Git LFS 指针不参与文本审查。');
-  if (/\r(?!\n)/.test(value)) throw new Error('不支持单独使用 CR 换行的文件。');
-  return value;
 }
 
 export function token(...values: (string | null)[]) {
@@ -58,10 +47,10 @@ export async function readDisk(root: string, file: string): Promise<Content> {
     cursor = path.join(cursor, part);
     const stat = await fs.lstat(cursor).catch(missing);
     if (!stat) return null;
-    if (stat.isSymbolicLink()) throw new Error('跳过符号链接和目录联接。');
+    if (stat.isSymbolicLink()) throw new UnsupportedContent('跳过符号链接和目录联接。');
     if (cursor === path.normalize(file)) {
-      if (!stat.isFile()) throw new Error('仅支持常规文件。');
-      if (stat.size > limit) throw new Error(tooLarge);
+      if (!stat.isFile()) throw new UnsupportedContent('仅支持常规文件。');
+      if (stat.size > limit) throw new UnsupportedContent(tooLarge);
     }
   }
   const bytes = await fs.readFile(file).catch(missing);
@@ -81,30 +70,37 @@ export async function restoreMissing(root: string, file: string, value: string) 
 }
 
 export class Git {
+  // Only cache immutable object IDs and their classification, never the file contents.
+  private readonly textBlobs = new Map<string, boolean>();
   constructor(
     readonly executable: string,
     readonly root: string
   ) {}
 
-  private async read(args: string[]) {
+  private async read(args: string[], input?: string, maxBuffer = limit + 1) {
     try {
       const flags = args[0] === 'check-ignore' ? [] : ['--literal-pathspecs'];
-      const { stdout } = await execute(
+      const processResult = execute(
         this.executable,
         ['--no-optional-locks', '-c', 'core.fsmonitor=false', ...flags, ...args],
         {
           cwd: this.root,
           encoding: 'buffer',
           windowsHide: true,
-          maxBuffer: limit + 1,
+          maxBuffer,
           timeout: 10000,
           env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1' },
         }
       );
-      return stdout;
+      if (input !== undefined) {
+        const stdin = processResult.child.stdin!;
+        stdin.on('error', () => {}); // A failed Git process may close its pipe early.
+        stdin.end(input);
+      }
+      return (await processResult).stdout;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER')
-        throw new Error(tooLarge);
+        throw new UnsupportedContent(tooLarge);
       throw e;
     }
   }
@@ -129,6 +125,100 @@ export class Git {
     const id = head ? third : second;
     if (!/^[0-9a-f]{40,64}$/.test(id)) throw new Error('无法识别 Git 对象。');
     return { id: mode + ' ' + id, text: decode(await this.read(['cat-file', 'blob', id])) };
+  }
+
+  // A deleted file has no bytes to inspect on disk. Check the index and, for
+  // staged changes, HEAD as well. Use NUL-delimited paths and batched blob reads.
+  async excludedFiles(files: string[], checkHead: ReadonlySet<string>) {
+    const paths = new Map(files.map((file) => [relative(this.root, file), file]));
+    const excluded = new Set<string>();
+    for (const names of this.batches(files)) {
+      const attrs = (await this.read(['check-attr', '-z', 'diff', 'filter', 'binary', '--', ...names]))
+        .toString('utf8')
+        .split('\0');
+      for (let i = 0; i + 2 < attrs.length; i += 3) {
+        const [name, attr, value] = attrs.slice(i, i + 3);
+        if (
+          (attr === 'diff' && (value === 'unset' || value === 'binary')) ||
+          (attr === 'filter' && value === 'lfs') ||
+          (attr === 'binary' && value === 'set')
+        )
+          excluded.add(paths.get(name)!);
+      }
+      const candidates = names.filter((n) => !excluded.has(paths.get(n)!));
+      if (!candidates.length) continue;
+      const head = candidates.filter((n) => checkHead.has(paths.get(n)!));
+      const [index, prior] = await Promise.all([
+        this.read(['ls-files', '--stage', '-z', '--', ...candidates]),
+        head.length ? this.read(['ls-tree', '-z', 'HEAD', '--', ...head]) : Buffer.alloc(0),
+      ]);
+      const blobs = new Map<string, string[]>();
+      for (const raw of [index, prior]) {
+        for (const row of raw.toString('utf8').split('\0')) {
+          const tab = row.indexOf('\t');
+          if (tab < 0) continue;
+          const file = paths.get(row.slice(tab + 1));
+          if (!file) continue;
+          const [mode, second, third] = row.slice(0, tab).split(' ');
+          const oid = raw === index ? second : third;
+          if (!/^100(644|755)$/.test(mode)) {
+            excluded.add(file);
+            continue;
+          }
+          if (!/^[0-9a-f]{40,64}$/.test(oid)) throw new Error('无法识别 Git 对象。');
+          if (!blobs.has(oid)) blobs.set(oid, []);
+          blobs.get(oid)!.push(file);
+        }
+      }
+      const unknown = [...blobs.keys()].filter((id) => !this.textBlobs.has(id));
+      if (unknown.length) await this.classifyBlobs(unknown);
+      for (const [oid, owners] of blobs)
+        if (this.textBlobs.get(oid) === false) for (const file of owners) excluded.add(file);
+      if (this.textBlobs.size > 10000) this.textBlobs.clear();
+    }
+    return excluded;
+  }
+
+  private async classifyBlobs(ids: string[]) {
+    // Check object sizes without reading large binary objects into the extension host.
+    const info = (await this.read(['cat-file', '--batch-check'], ids.join('\n') + '\n'))
+      .toString('ascii')
+      .split('\n');
+    let batch: string[] = [],
+      size = 0;
+    const flush = async () => {
+      if (!batch.length) return;
+      const bytes = await this.read(
+        ['cat-file', '--batch'],
+        batch.join('\n') + '\n',
+        size + batch.length * 128
+      );
+      let pos = 0;
+      for (const oid of batch) {
+        const end = bytes.indexOf(10, pos);
+        const [id, type, n] = bytes.toString('ascii', pos, end).split(' ');
+        if (end < pos || id !== oid || type !== 'blob' || !/^\d+$/.test(n))
+          throw new Error('无法读取 Git 文本版本。');
+        const next = end + 1 + Number(n);
+        if (bytes[next] !== 10) throw new Error('Git 数据不完整。');
+        this.textBlobs.set(oid, supportsBytes(bytes.subarray(end + 1, next)));
+        pos = next + 1;
+      }
+      batch = [];
+      size = 0;
+    };
+    for (const [i, oid] of ids.entries()) {
+      const [id, type, n] = (info[i] ?? '').split(' ');
+      if (id !== oid || type !== 'blob' || !/^\d+$/.test(n)) throw new Error('无法读取 Git 文件大小。');
+      if (Number(n) > limit) {
+        this.textBlobs.set(oid, false);
+        continue;
+      }
+      if (size + Number(n) > 4 * limit) await flush();
+      batch.push(oid);
+      size += Number(n);
+    }
+    await flush();
   }
 
   // Request literal paths in bounded batches. --no-renames keeps each -z record self-contained.

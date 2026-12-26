@@ -1,6 +1,7 @@
 import * as v from 'vscode';
 import { lstat } from 'node:fs/promises';
-import { Git, readDisk, token, changed, tooLarge, type LineCounts } from './git';
+import { Git, readDisk, token, changed, type LineCounts } from './git';
+import { decode, supportsBytes, UnsupportedContent } from './content';
 import { fileCounts } from './presentation';
 import { Preferences } from './options';
 import { Session, type Anchor, type Content, same, withStyle, plain, blocks } from './review';
@@ -85,13 +86,19 @@ export class Store {
   private savedCounts = new Map<string, LineCounts | null>();
   private readonly touched = new Map<string, number>();
   private readonly mtimes = new Map<string, number>();
+  private readonly clients = new WeakMap<Repository, Git>();
+  private diskText = new Map<string, boolean>();
+  private gitText = new Map<string, boolean>();
   touch(uri: v.Uri) {
+    this.diskText.delete(key(uri));
     if (uri.scheme === 'file' && !this.preferences.ignored(uri)) this.touched.set(key(uri), Date.now());
   }
   private checkAnchors = false;
   constructor(readonly api: GitAPI) {}
 
   invalidate() {
+    this.diskText = new Map();
+    this.gitText = new Map();
     this.mtimes.clear();
     this.cache.clear();
     this.savedCounts = new Map();
@@ -162,7 +169,12 @@ export class Store {
   }
 
   private git(repo: Repository) {
-    return new Git(this.api.git.path, repo.rootUri.fsPath);
+    let git = this.clients.get(repo);
+    if (!git || git.executable !== this.api.git.path) {
+      git = new Git(this.api.git.path, repo.rootUri.fsPath);
+      this.clients.set(repo, git);
+    }
+    return git;
   }
 
   async head(uri: v.Uri) {
@@ -247,6 +259,7 @@ export class Store {
 
   async snapshot(uri: v.Uri, fresh = false): Promise<Snapshot> {
     if (this.preferences.ignored(uri)) throw new Error('已按忽略规则跳过文件。');
+    if (this.gitText.get(key(uri)) === false) throw new UnsupportedContent('该文件不参与文本审查。');
     const repo = this.repo(uri);
     const file = key(uri),
       root = repo.rootUri.fsPath;
@@ -266,9 +279,7 @@ export class Store {
     const doc = docFor(uri);
     let current = disk;
     if (doc?.isDirty) {
-      const text = doc.getText();
-      if (Buffer.byteLength(text) > 1024 * 1024) throw new Error(tooLarge);
-      if (text.includes('\0')) throw new Error('不支持二进制文件。');
+      const text = decode(Buffer.from(doc.getText()));
       current = withStyle(
         plain(text),
         text.startsWith('\uFEFF') ? text : (disk?.startsWith('\uFEFF') ? '\uFEFF' : '') + text
@@ -289,7 +300,7 @@ export class Store {
     };
   }
 
-  rawRows() {
+  private rawRows(previous?: Iterable<string>) {
     const result = new Map<string, FileRow>();
     const add = (uri: v.Uri, state: FileRow['state'], fresh = false, missing = false) => {
       if (this.preferences.ignored(uri)) return;
@@ -337,12 +348,62 @@ export class Store {
       const row = result.get(key(doc.uri));
       if (row) row.dirty = true;
     }
+    // Include files which reverted since the last automatic snapshot, but put
+    // them through exactly the same content checks as the live tree.
+    if (previous) for (const file of previous) if (!result.has(file)) add(v.Uri.file(file), 'pending');
     return result;
+  }
+
+  async reviewRows(previous?: Iterable<string>) {
+    const rows = this.rawRows(previous);
+    const disk = this.diskText,
+      git = this.gitText;
+    const tasks = new Map<Repository, string[]>();
+    const heads = new Set<string>();
+    await inBatches([...rows.values()], async (row) => {
+      const file = key(row.uri),
+        repo = this.api.getRepository(row.uri);
+      if (!repo) {
+        rows.delete(file);
+        return;
+      }
+      if (!disk.has(file)) {
+        try {
+          await readDisk(repo.rootUri.fsPath, file);
+          disk.set(file, true);
+        } catch (e) {
+          // A temporary access error must not silently turn into a permanent exclusion.
+          if (e instanceof UnsupportedContent) disk.set(file, false);
+        }
+      }
+      const doc = row.dirty ? docFor(row.uri) : undefined;
+      if (
+        disk.get(file) === false ||
+        git.get(file) === false ||
+        (doc && !supportsBytes(Buffer.from(doc.getText())))
+      ) {
+        rows.delete(file);
+        return;
+      }
+      if (!git.has(file)) {
+        if (!tasks.has(repo)) tasks.set(repo, []);
+        tasks.get(repo)!.push(file);
+        if (repo.state.HEAD?.commit && (row.staged || row.state === 'conflict')) heads.add(file);
+      }
+    });
+    for (const [repo, files] of tasks) {
+      const excluded = await this.git(repo).excludedFiles(files, heads);
+      for (const file of files) {
+        git.set(file, !excluded.has(file));
+        if (excluded.has(file)) rows.delete(file);
+      }
+    }
+    return rows;
   }
 
   async rows() {
     await this.validateAnchors();
-    const rows = this.rawRows();
+    const rows = await this.reviewRows();
     const checks = [...rows.values()].filter(
       (r) => r.state !== 'conflict' && (r.dirty || this.session.anchors.has(key(r.uri)))
     );
@@ -358,7 +419,8 @@ export class Store {
         else if (this.repo(row.uri).state.indexChanges.some((c) => key(c.uri) === file)) row.state = 'staged';
         else rows.delete(file);
       } catch (e) {
-        if (e instanceof Error && e.message.includes('被 Git 忽略')) rows.delete(file);
+        if (e instanceof UnsupportedContent || (e instanceof Error && e.message.includes('被 Git 忽略')))
+          rows.delete(file);
       }
     });
     for (const file of this.touched.keys()) if (!rows.has(file)) this.touched.delete(file);
@@ -450,7 +512,9 @@ export class Store {
 
   async start() {
     await this.refresh();
-    const files = [...this.rawRows().values()].filter((x) => x.state === 'pending' || x.state === 'reviewed');
+    const files = [...(await this.reviewRows()).values()].filter(
+      (x) => x.state === 'pending' || x.state === 'reviewed'
+    );
     if (files.length > 500) throw new Error('有超过 500 个改动文件，请先在 Git 中整理改动。');
     const snapshots = new Map<string, Anchor>();
     const skipped: string[] = [];

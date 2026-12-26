@@ -263,14 +263,40 @@ exports.run = async function () {
     await cmd('refresh');
     const binary = path.join(cwd, 'binary.dat');
     fs.writeFileSync(binary, Buffer.from([0, 1, 2]));
+    const content = path.join(cwd, 'Content');
+    fs.mkdirSync(content);
+    for (let i = 0; i < 505; i++) fs.writeFileSync(path.join(content, 'BP_' + i + '.uasset'), 'placeholder');
+    fs.writeFileSync(path.join(content, 'Map.UMAP'), 'placeholder');
+    fs.writeFileSync(path.join(content, 'icon.PnG'), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+    fs.writeFileSync(path.join(content, 'Preview.jpg'), 'version https://git-lfs.github.com/spec/v1\n');
+    fs.writeFileSync(path.join(content, 'unknown'), Buffer.from([1, 2, 3]));
+    fs.writeFileSync(path.join(content, 'test.pointer'), 'version https://git-lfs.github.com/spec/v1\n');
     await cmd('refresh');
-    assert.deepEqual(await cmd('acceptAll'), { accepted: 4, skipped: 1 });
-    assert.deepEqual((await cmd('show')).groups, { added: 1 });
+    await checkSidebar({ added: 1, modified: 2, deleted: 1 });
+    assert.equal(await cmd('selectAll'), 4);
+    assert.equal(await cmd('selectNone'), 0);
+    const checkpoint = await cmd('snapshot', 'only reviewable files');
+    const saved = (await cmd('history')).find((x) => x.id === checkpoint);
+    assert.ok(saved);
+    assert.equal(saved.files.length, 4);
+    assert.equal(await cmd('start'), 4);
+    await cmd('reset');
+    await cmd('refresh');
+    assert.deepEqual(await cmd('acceptAll'), { accepted: 4, skipped: 0 });
+    assert.deepEqual((await cmd('show')).groups, {});
     assert.equal(await cmd('undo'), 4);
     assert.deepEqual(fs.readFileSync(binary), Buffer.from([0, 1, 2]));
+    fs.writeFileSync(binary, 'this file is now text\n');
+    await cmd('refresh');
+    assert.ok((await cmd('show')).files.includes('binary.dat'));
+    fs.writeFileSync(binary, Buffer.from([254, 253, 252]));
+    await cmd('refresh');
+    assert.ok(!(await cmd('show')).files.includes('binary.dat'));
     fs.unlinkSync(binary);
     await cmd('refresh');
-    log('PASS unsupported binary file remains visible and unchanged');
+    log(
+      'PASS >500 UE and image assets filtered before count, selection, start, snapshots and accept; content re-checked'
+    );
     assert.deepEqual(await cmd('acceptAll'), { accepted: 4, skipped: 0 });
     await cmd('refresh');
     assert.deepEqual((await cmd('show')).groups, {});
@@ -307,6 +333,39 @@ exports.run = async function () {
     await checkSidebar({ added: 1, modified: 2, deleted: 1 });
     log('PASS staged additions and deletions stay in their groups');
     log('PASS staged changes safe');
+    // Exercise both deleted paths (no working copy bytes) and newly staged assets.
+    const rawOld = path.join(cwd, 'payload.custom'),
+      rawStaged = path.join(cwd, 'staged.custom');
+    const blob = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 1, 2]);
+    for (const name of [rawOld, rawStaged]) fs.writeFileSync(name, blob);
+    git('add', '--', 'payload.custom', 'staged.custom');
+    git(
+      '-c',
+      'core.hooksPath=.empty-hooks',
+      '-c',
+      'user.name=ReviewTest',
+      '-c',
+      'user.email=review@example.invalid',
+      '-c',
+      'commit.gpgSign=false',
+      'commit',
+      '-qm',
+      'test binary baselines'
+    );
+    fs.unlinkSync(rawOld);
+    fs.unlinkSync(rawStaged);
+    git('add', '--', 'staged.custom', 'Content/Map.UMAP', 'Content/icon.PnG');
+    const ueFiles = ['Actor.cpp', 'Config.ini', 'Demo.uproject', 'Demo.uplugin', 'Vector.svg'];
+    for (const name of ueFiles) fs.writeFileSync(path.join(cwd, name), '中文 text\n');
+    await cmd('refresh');
+    const mixed = await cmd('show');
+    assert.deepEqual(mixed.files.slice().sort(), [...ueFiles, 'other.txt'].sort());
+    assert.deepEqual(await cmd('acceptAll'), { accepted: 6, skipped: 0 });
+    assert.deepEqual((await cmd('show')).files, []);
+    assert.ok(git('status', '--porcelain').includes('payload.custom'));
+    log(
+      'PASS deleted and staged binary assets stay in Git only; UE project, source, config and SVG remain reviewable'
+    );
     log('ALL HOST TESTS PASSED');
   } catch (e) {
     log('FAIL', e.stack || e);

@@ -187,6 +187,9 @@ exports.run = async () => {
     fs.mkdirSync(file('Source/Generated'), { recursive: true });
     fs.writeFileSync(file('Source/Generated/a.cpp'), 'ignored');
     fs.writeFileSync(file('a.skip'), 'ignored');
+    fs.writeFileSync(file('Source/BP_Player.uasset'), 'UE asset placeholder');
+    fs.writeFileSync(file('Source/Avatar.png'), Buffer.from([1, 2, 3]));
+    fs.writeFileSync(file('Source/opaque-data'), Buffer.from([0, 1, 2]));
     fs.writeFileSync(user.fsPath, 'alpha\nbeta\nc\nd\nold changed\n');
     fs.writeFileSync(extra.fsPath, 'new\n');
     fs.writeFileSync(other.fsPath, 'different\n');

@@ -1,5 +1,6 @@
 import * as v from 'vscode';
 import { relative } from './git';
+import { isBinaryPath } from './content';
 const picomatch: (
   pattern: string,
   options: Record<string, unknown>
@@ -30,7 +31,7 @@ export class Preferences {
   }
   ignored(uri: v.Uri) {
     const folder = v.workspace.getWorkspaceFolder(uri);
-    if (!folder || uri.scheme !== 'file') return true;
+    if (!folder || uri.scheme !== 'file' || isBinaryPath(uri.fsPath)) return true;
     const root = folder.uri.fsPath;
     let check = this.ignores.get(root);
     if (!check) {

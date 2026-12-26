@@ -74,6 +74,7 @@ class Workbench {
   private timer?: NodeJS.Timeout;
   private readonly reloadTimers = new Map<Repository, NodeJS.Timeout>();
   private generation = 0;
+  private latestRender?: Promise<void>;
   private counting?: { rows: ReviewTree['rows']; done: Promise<void> };
   private busy = false;
   private disposed = false;
@@ -526,8 +527,13 @@ class Workbench {
     );
   }
 
-  private async render() {
-    const id = ++this.generation;
+  private render(): Promise<void> {
+    clearTimeout(this.timer);
+    this.latestRender = this.renderGeneration(++this.generation);
+    return this.latestRender;
+  }
+
+  private async renderGeneration(id: number): Promise<void> {
     await this.history.sync();
     if (this.scope !== this.store.scope()) {
       this.tree.selected.clear();
@@ -537,7 +543,10 @@ class Workbench {
       this.tree.recent = options.recent;
     }
     const rows = await this.store.rows();
-    if (id !== this.generation || this.disposed) return;
+    if (this.disposed) return;
+    // A Git event can supersede an explicit refresh while text eligibility is checked.
+    // A command waiting for the list must observe the newer result.
+    if (id !== this.generation) return this.latestRender;
     this.tree.setRows(rows);
     if (this.view.visible || this.explorer.visible) void this.countFiles();
     this.editors.lenses.fire();

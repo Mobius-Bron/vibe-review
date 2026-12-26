@@ -123,11 +123,10 @@ export class History implements v.TreeDataProvider<HistoryNode>, v.Disposable {
   }
 
   private async collect(manual: boolean) {
-    const rows = this.store.rawRows();
+    const rows = await this.store.reviewRows(manual ? undefined : this.previous.keys());
     const names = new Set(
       [...rows.values()].filter((r) => r.state !== 'staged' && r.state !== 'conflict').map((r) => key(r.uri))
     );
-    if (!manual) for (const name of this.previous.keys()) if (!rows.has(name)) names.add(name);
     const result = new Map<string, FileVersion>();
     const items = [...names];
     if (items.length > 500) throw new Error('修改文件超过 500 个，请先配置忽略规则。');
