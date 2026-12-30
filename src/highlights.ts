@@ -99,7 +99,11 @@ export class Highlights implements v.Disposable {
             if (!part.removed || !showPreview) continue;
             const line = lineOf(part, doc.lineCount);
             const range = doc.lineAt(line).range;
-            const hover = new v.MarkdownString('**删除 ' + part.removed + ' 行**');
+            const hover = new v.MarkdownString(
+              part.csv || part.wholeReason ? '**改动说明**' : '**删除 ' + part.removed + ' 行**'
+            );
+            if (part.csv?.preview) hover.appendText('\n' + part.csv.preview.join('\n→ ') + '\n');
+            if (part.wholeReason) hover.appendText(part.wholeReason + '，仅支持整文件处理。');
             const old = before.slice(part.oldStart, part.oldStart + Math.min(20, part.removed)).join('');
             hover.appendCodeblock(old.slice(0, 2400), doc.languageId);
             if (part.removed > 20 || old.length > 2400)

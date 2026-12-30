@@ -312,7 +312,7 @@ export class Overview implements v.Disposable {
       const s = await this.store.snapshot(row.uri);
       const base = row.state === 'pending' ? s.base : await this.store.head(row.uri);
       if (!current()) return;
-      const parts = blocks(base, s.current);
+      const parts = row.state === 'pending' ? changes(s) : blocks(base, s.current, key(row.uri));
       const value = totals(parts);
       this.currentStamp = s.stamp;
       this.send({

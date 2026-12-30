@@ -372,6 +372,18 @@ input::placeholder {
 #diff {
   padding: 16px 20px 40px;
 }
+.csv-title {
+  font: 12px/1.5 var(--font);
+  overflow-wrap: anywhere;
+}
+.hunk:has(.csv-title) code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+.hunk:has(.csv-title) .code {
+  grid-template-columns: minmax(0, 1fr);
+}
 .hunk {
   scroll-margin-top: 10px;
   border: 1px solid var(--edge);

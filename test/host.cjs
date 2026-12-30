@@ -366,6 +366,70 @@ exports.run = async function () {
     log(
       'PASS deleted and staged binary assets stay in Git only; UE project, source, config and SVG remain reviewable'
     );
+    // Generated fixture only. The staged CSV represents a previous export.
+    const csv = v.Uri.file(path.join(cwd, 'Generated.csv'));
+    const table = (after, variable = false) => {
+      const rows = ['---,Type,Description' + (after ? ',NewColumn' : '')];
+      for (let i = 0; i < 1700; i++) {
+        rows.push(
+          i +
+            ',' +
+            (after && i % 49 === 0 ? 'new' : 'old') +
+            ',"comma, ""quoted"" ' +
+            '.'.repeat(450) +
+            '"' +
+            (after ? ',' + (variable ? String(i) : '()') : '')
+        );
+      }
+      return rows.join('\r\n') + '\r\n';
+    };
+    fs.writeFileSync(csv.fsPath, table(false));
+    git('add', '--', 'Generated.csv');
+    const tableIndex = git('write-tree');
+    fs.writeFileSync(csv.fsPath, table(true));
+    await cmd('refresh');
+    const csvEditor = await show(csv);
+    const actions = await until(async () => {
+      const list = await lenses(csv);
+      return list.length === 36 && list;
+    }, 'column plus row lenses');
+    assert.match(actions[0].command.title, /确认整列/);
+    assert.ok(await runLens((await lenses(csv, 'reject'))[1]));
+    assert.match(csvEditor.document.lineAt(1).text, /^0,old,.*?,\(\)$/);
+    assert.match(csvEditor.document.lineAt(50).text, /^49,new,.*?,\(\)$/);
+    assert.match(csvEditor.document.lineAt(0).text, /NewColumn$/);
+    assert.equal(await runLens(actions[0]), false, 'stale column action must be rejected');
+    assert.ok(await runLens((await lenses(csv))[0]));
+    assert.equal((await lenses(csv)).length, 34);
+    await cmd('inline', csv);
+    const single = v.window.activeTextEditor.document;
+    assert.equal(single.uri.scheme, 'vibe-inline');
+    assert.equal((await lenses(single.uri)).length, 34);
+    await cmd('overview');
+    await until(
+      () => v.window.tabGroups.activeTabGroup.activeTab?.label === '改动总览 · 1 待审',
+      'CSV overview'
+    );
+    assert.equal(await cmd('acceptFile', csv), true);
+    assert.deepEqual((await cmd('show')).files, []);
+    assert.equal(await cmd('undo'), 1);
+    assert.ok(csvEditor.document.isDirty);
+    assert.ok(fs.readFileSync(csv.fsPath, 'utf8') === table(true));
+    assert.equal(git('write-tree'), tableIndex);
+    log(
+      'PASS 1,701-line CSV in editor, structured lenses, reject record, stale guard, accept column and file, undo'
+    );
+    const fallback = v.Uri.file(path.join(cwd, 'Variable.csv'));
+    fs.writeFileSync(fallback.fsPath, table(false));
+    git('add', '--', 'Variable.csv');
+    fs.writeFileSync(fallback.fsPath, table(true, true));
+    await cmd('refresh');
+    await show(fallback);
+    assert.equal((await lenses(fallback, 'reject')).length, 0);
+    assert.equal((await lenses(fallback, 'rejectFile')).length, 1);
+    assert.equal(await cmd('acceptFile', fallback), true);
+    assert.ok(fs.readFileSync(fallback.fsPath, 'utf8') === table(true, true));
+    log('PASS non-uniform schema change allows whole-file actions only');
     log('ALL HOST TESTS PASSED');
   } catch (e) {
     log('FAIL', e.stack || e);

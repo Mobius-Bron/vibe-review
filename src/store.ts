@@ -238,7 +238,7 @@ export class Store {
           ? doc.getText()
           : await readDisk(this.repo(row.uri).rootUri.fsPath, key(row.uri));
         if (current?.includes('\0')) throw new Error('二进制文件');
-        record(row, fileCounts(base, current));
+        record(row, fileCounts(base, current, key(row.uri)));
       } catch {
         row.stats = null;
       }
@@ -546,8 +546,18 @@ export class Store {
   }
 }
 
+// Reuse the same decision boundaries for lenses, navigation, preview and the
+// eventual click. Bound memory even when several large tables are open.
+const recentPlans = new Map<string, ReturnType<typeof blocks>>();
 export function changes(s: Snapshot) {
-  return blocks(s.base, s.current);
+  const name = key(s.uri);
+  const id = name + '\0' + s.stamp;
+  const previous = recentPlans.get(id);
+  if (previous) return previous;
+  const plan = blocks(s.base, s.current, name);
+  if (recentPlans.size >= 4) recentPlans.delete(recentPlans.keys().next().value!);
+  recentPlans.set(id, plan);
+  return plan;
 }
 
 async function inBatches<T>(items: T[], fn: (item: T) => Promise<void>) {

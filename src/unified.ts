@@ -13,7 +13,12 @@ export interface Mark {
   end: number;
   added: boolean;
 }
-export function unify(before: Content, after: Content, folded: ReadonlySet<number> = new Set()) {
+export function unify(
+  before: Content,
+  after: Content,
+  folded: ReadonlySet<number> = new Set(),
+  edits = blocks(before, after)
+) {
   const a = lines(before),
     b = lines(after);
   const content: string[] = [],
@@ -27,11 +32,12 @@ export function unify(before: Content, after: Content, folded: ReadonlySet<numbe
     );
   }
   let next = 0;
-  for (const [index, part] of blocks(before, after).entries()) {
+  for (const [index, part] of edits.entries()) {
     const { oldStart: x, newStart: y, added, removed } = part;
     for (; next < y; next++) push(' ', b[next], next);
     const start = content.length,
       hide = removed > 0 && folded.has(index);
+    if (part.csv?.reject && !part.csv.column) a[x] = part.csv.reject;
     if (hide) push('−', '… 已折叠 ' + removed + ' 行 …\n', y);
     else for (let i = 0; i < removed; i++) push('−', a[x + i], y);
     const oldRows = hide ? 1 : removed;
@@ -40,7 +46,7 @@ export function unify(before: Content, after: Content, folded: ReadonlySet<numbe
       push(before === null ? '+' : '−', before === null ? '新增空文件\n' : '删除空文件\n', 0);
     const end = content.length;
     parts.push({ ...part, start, end, oldRows, folded: hide });
-    if (!hide)
+    if (!hide && !part.wholeReason)
       for (let i = 0; i < Math.min(added, removed) && marks.length < 1500; i++) {
         const old = a[x + i].replace(/\n$/, ''),
           fresh = b[y + i].replace(/\n$/, '');

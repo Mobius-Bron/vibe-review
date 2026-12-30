@@ -308,6 +308,8 @@ export class ReviewTree implements v.TreeDataProvider<ReviewNode> {
       const s = await this.store.snapshot(node.uri);
       const lineCount = plain(s.current).split('\n').length;
       const parts = changes(s);
+      if (parts[0]?.wholeReason)
+        return [{ kind: 'info', message: parts[0].wholeReason + '，请按整文件处理。' }];
       if (!parts.length)
         return [{ kind: 'info', message: '无待审文本差异（可能只更改了文件属性或换行符）。' }];
       return parts.map((block, index) => ({
@@ -456,12 +458,32 @@ export class Editors implements v.CodeLensProvider, v.TextDocumentContentProvide
         const n = lineOf(part, doc.lineCount);
         const range = new v.Range(n, 0, n, 0);
         const count = label(part);
-        const accept = s.current === null ? '确认删除' : '确认';
-        const reject = s.current === null ? '恢复文件' : s.base === null ? '打回新增文件' : '打回';
+        const accept = part.wholeReason
+          ? '确认本文件'
+          : part.csv?.column
+            ? '确认整列'
+            : s.current === null
+              ? '确认删除'
+              : '确认';
+        const reject = part.wholeReason
+          ? '打回本文件'
+          : part.csv?.column
+            ? '打回整列'
+            : s.current === null
+              ? '恢复文件'
+              : s.base === null
+                ? '打回新增文件'
+                : '打回';
         result.push(
           new v.CodeLens(range, action('inline', '$(diff-single) 行内对比 ' + count, target)),
-          new v.CodeLens(range, action('accept', '$(check) ' + accept, target)),
-          new v.CodeLens(range, action('reject', '$(discard) ' + reject, target)),
+          new v.CodeLens(
+            range,
+            action(part.wholeReason ? 'acceptFile' : 'accept', '$(check) ' + accept, target)
+          ),
+          new v.CodeLens(
+            range,
+            action(part.wholeReason ? 'rejectFile' : 'reject', '$(discard) ' + reject, target)
+          ),
           new v.CodeLens(range, action('prev', '$(arrow-up) 上一处', target)),
           new v.CodeLens(
             range,

@@ -1,6 +1,6 @@
 import * as v from 'vscode';
 import { unify } from './unified';
-import { key, Store, type Snapshot } from './store';
+import { key, Store, changes, type Snapshot } from './store';
 import { label } from './review';
 import { changed } from './git';
 
@@ -46,7 +46,7 @@ export class Inline implements v.TextDocumentContentProvider, v.CodeLensProvider
     );
   }
   private set(s: Snapshot, folded = new Set<number>()) {
-    const model = { uri: s.uri, stamp: s.stamp, folded, data: unify(s.base, s.current, folded) };
+    const model = { uri: s.uri, stamp: s.stamp, folded, data: unify(s.base, s.current, folded, changes(s)) };
     this.models.set(key(s.uri), model);
     return model;
   }
@@ -111,8 +111,18 @@ export class Inline implements v.TextDocumentContentProvider, v.CodeLensProvider
     for (const [index, p] of m.data.parts.entries()) {
       const target = { uri: m.uri, index, stamp: m.stamp };
       entry(p.start, 'source', '$(go-to-file) 编辑源码  ' + label(p), m.uri, p.newStart);
-      entry(p.start, 'accept', '$(check) 确认', target);
-      entry(p.start, 'reject', '$(discard) 打回', target);
+      entry(
+        p.start,
+        p.wholeReason ? 'acceptFile' : 'accept',
+        '$(check) 确认' + (p.wholeReason ? '本文件' : p.csv?.column ? '整列' : ''),
+        target
+      );
+      entry(
+        p.start,
+        p.wholeReason ? 'rejectFile' : 'reject',
+        '$(discard) 打回' + (p.wholeReason ? '本文件' : p.csv?.column ? '整列' : ''),
+        target
+      );
       if (p.removed) entry(p.start, 'fold', p.folded ? '展开删除' : '折叠删除', target);
       entry(p.start, 'prev', '$(arrow-up) 上一处', target);
       entry(p.start, 'next', '$(arrow-down) 下一处', target);

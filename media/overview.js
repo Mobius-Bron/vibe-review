@@ -280,6 +280,8 @@ function display(data) {
   const description = make('div', 'description');
   const status = pending ? '待审改动' : states[f.state] + ' · HEAD 对比';
   description.append(make('span', 'muted', status));
+  if (data.parts?.[0]?.column)
+    description.append(make('span', 'muted', '1 项列变更 · ' + (data.value.count - 1) + ' 条记录修改'));
   if (data.value) description.append(delta(data.value));
   bar.append(description);
   if (!data.error && pending && data.value.count) {
@@ -307,15 +309,23 @@ function display(data) {
           'jump',
           '跳转到源文件'
         ),
-        delta(part)
+        part.title ? make('span', 'csv-title', part.title) : delta(part)
       );
       head.append(loc);
-      if (pending) {
+      if (pending && !part.wholeReason) {
         const buttons = make('div', 'actions');
-        if (!part.skipped) {
+        if (!part.skipped && !part.clipped) {
           buttons.append(
-            button(data.missing ? '恢复文件' : '打回', () => post('reject', { index: part.index }), 'danger'),
-            button(data.missing ? '确认删除' : '确认', () => post('accept', { index: part.index }), 'keep')
+            button(
+              data.missing ? '恢复文件' : part.column ? '打回整列' : '打回',
+              () => post('reject', { index: part.index }),
+              'danger'
+            ),
+            button(
+              data.missing ? '确认删除' : part.column ? '确认整列' : '确认',
+              () => post('accept', { index: part.index }),
+              'keep'
+            )
           );
         } else buttons.append(button('查看完整改动', () => post('open', { index: part.index })));
         head.append(buttons);
@@ -323,7 +333,13 @@ function display(data) {
       const code = make('div', 'code');
       for (const row of part.rows) code.append(codeRow(row));
       if (!part.rows.length) code.append(make('p', 'empty', data.missing ? '删除空文件' : '新增空文件'));
-      section.append(head, code);
+      section.append(head);
+      if (part.wholeReason)
+        section.append(
+          make('p', 'note', part.wholeReason + '。为避免只改动部分记录，请按整份文件核对和处理。')
+        );
+      if (part.clipped) section.append(make('p', 'note', '字段较长，预览已截短，请查看完整改动。'));
+      section.append(code);
       if (part.skipped)
         section.append(make('p', 'note', '还有 ' + part.skipped + ' 行，打开左右对比查看全部内容。'));
       fragment.append(section);

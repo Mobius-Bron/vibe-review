@@ -1,4 +1,5 @@
 import { diffArrays } from 'diff';
+import { csvBlocks, type CsvEdit } from './csv';
 
 // null means a missing file. An existing empty file is a real change.
 export type Content = string | null;
@@ -7,6 +8,8 @@ export interface Block {
   newStart: number;
   removed: number;
   added: number;
+  csv?: CsvEdit;
+  wholeReason?: string;
 }
 
 export function plain(value: Content) {
@@ -22,14 +25,26 @@ export function lines(value: Content) {
   return plain(value).match(/[^\n]*\n|[^\n]+$/g) ?? [];
 }
 
-export function blocks(base: Content, current: Content): Block[] {
+export function blocks(base: Content, current: Content, file = ''): Block[] {
   if (same(base, current)) return [];
   const a = lines(base),
     b = lines(current);
   if (!a.length || !b.length) return [{ oldStart: 0, newStart: 0, removed: a.length, added: b.length }];
+  if (/\.csv$/i.test(file)) {
+    const csv = csvBlocks(a.join(''), b.join(''), a.length, b.length);
+    if (csv) return csv;
+  }
   const parts = diffArrays(a, b, { timeout: 75, maxEditLength: 1600 });
-  // Never turn a timeout into a single, deceptively small-looking operation.
-  if (!parts) throw new Error('改动过大，无法安全分块。请用“查看与上次提交的完整差异”。');
+  if (!parts)
+    return [
+      {
+        oldStart: 0,
+        newStart: 0,
+        removed: a.length,
+        added: b.length,
+        wholeReason: '大范围改写，未能可靠分块',
+      },
+    ];
   let left = 0,
     right = 0,
     open: Block | undefined;
@@ -63,16 +78,18 @@ function slice(content: Content, start: number, count: number) {
 }
 
 export function oldLines(base: Content, block: Block) {
-  return slice(base, block.oldStart, block.removed);
+  return block.csv?.reject ?? slice(base, block.oldStart, block.removed);
 }
 
 // Keep accepted edits on the comparison side. No changes to Git's index.
 export function advance(base: Content, current: Content, block?: Block): Content {
   if (!block || base === null || current === null) return current;
+  if (block.wholeReason) throw new Error('请使用“确认本文件”处理完整改动。');
+  if (block.csv?.column) return withStyle(block.csv.accept!, current);
   const before = lines(base);
   const merged =
     before.slice(0, block.oldStart).join('') +
-    slice(current, block.newStart, block.added) +
+    (block.csv?.accept ?? slice(current, block.newStart, block.added)) +
     before.slice(block.oldStart + block.removed).join('');
   return withStyle(merged, current);
 }
@@ -87,6 +104,8 @@ export function lineOf(block: Block, lineCount: number) {
 }
 
 export function label(block: Block) {
+  if (block.wholeReason) return '整文件 · ' + block.wholeReason;
+  if (block.csv?.title) return block.csv.title;
   return '+' + block.added + '  −' + block.removed;
 }
 

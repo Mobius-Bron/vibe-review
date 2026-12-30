@@ -258,7 +258,7 @@ export class History implements v.TreeDataProvider<HistoryNode>, v.Disposable {
       );
       try {
         row.description =
-          countLabel([{ stats: fileCounts(item.before, item.after) }]) + ' · ' + label(item.file);
+          countLabel([{ stats: fileCounts(item.before, item.after, item.file) }]) + ' · ' + label(item.file);
       } catch {
         row.description = label(item.file);
       }

@@ -1,7 +1,7 @@
 import * as v from 'vscode';
 import { basename } from 'node:path';
 import { changed, restoreMissing } from './git';
-import { advance, oldLines, plain, type Block } from './review';
+import { advance, oldLines, plain, same, type Block } from './review';
 import {
   assertFresh,
   changes,
@@ -769,11 +769,17 @@ class Workbench {
     if (onReview && !expected) throw new Error(changed);
     const s = await this.store.snapshot(uri, true);
     assertFresh(s, expected);
-    if (!changes(s).length) throw new Error('没有待审的文本改动。');
+    if (same(s.base, s.current)) throw new Error('没有待审的文本改动。');
     const block = whole ? undefined : findBlock(s, index);
+    if (block?.wholeReason) throw new Error(block.wholeReason + '。请核对后使用“确认本文件”或“打回本文件”。');
     if (accept) {
       this.store.session.accept(file, { id: s.id, text: advance(s.base, s.current, block) });
-      this.notice('已确认' + (whole ? '整个文件' : '此处改动') + ' · ' + basename(file));
+      this.notice(
+        '已确认' +
+          (whole ? '整个文件' : block?.csv?.column ? '整列改动' : '此处改动') +
+          ' · ' +
+          basename(file)
+      );
     } else if (!(await this.reject(s, block))) return false;
     await this.render();
     if (inline && index !== undefined) this.inline.advance(uri, index);
@@ -785,15 +791,18 @@ class Workbench {
       file = key(uri);
     const newFile = s.base === null;
     const deleted = s.current === null;
+    const column = block?.csv?.column;
     if (newFile && (s.dirty || s.disk === null))
       throw new Error('新增文件含有未保存内容，请先保存并重新检查。');
-    if (!block || newFile || deleted) {
-      const label = newFile ? '移到回收站' : deleted ? '恢复文件' : '打回待审改动';
-      const detail = newFile
-        ? '将移除整个新增文件。请先确认当前系统支持回收站。'
-        : deleted
-          ? '将从审查基准恢复此文件。已有同名文件时会停止。'
-          : '将先备份，再仅恢复本文件的待审代码块。本轮已确认的内容会保留，文本编辑可用 Ctrl+Z 撤销。';
+    if (!block || newFile || deleted || column) {
+      const label = column ? '打回整列' : newFile ? '移到回收站' : deleted ? '恢复文件' : '打回待审改动';
+      const detail = column
+        ? '将先备份，再对表头和所有记录撤销「' + block.csv!.title + '」，保留其他字段修改。'
+        : newFile
+          ? '将移除整个新增文件。请先确认当前系统支持回收站。'
+          : deleted
+            ? '将从审查基准恢复此文件。已有同名文件时会停止。'
+            : '将先备份，再仅恢复本文件的待审代码块。本轮已确认的内容会保留，文本编辑可用 Ctrl+Z 撤销。';
       const choice = await v.window.showWarningMessage(
         label + ' · ' + v.workspace.asRelativePath(uri, true),
         { modal: true, detail },
@@ -802,7 +811,7 @@ class Workbench {
       if (choice !== label) return false;
     }
 
-    if (!block || newFile || deleted) {
+    if (!block || newFile || deleted || column) {
       const fresh = await this.store.snapshot(uri, true);
       assertFresh(fresh, s.stamp);
       await this.history.backupFile(fresh);
@@ -832,8 +841,8 @@ class Workbench {
     assertFresh(now, s.stamp);
     if (doc.isClosed || plain(doc.getText()) !== plain(s.current)) throw new Error(changed);
     const edit = new v.WorkspaceEdit();
-    const from = block ? block.newStart : 0;
-    const to = block ? from + block.added : doc.lineCount;
+    const from = block && !column ? block.newStart : 0;
+    const to = block && !column ? from + block.added : doc.lineCount;
     const replacement = block ? oldLines(s.base, block) : plain(s.base);
     edit.replace(uri, new v.Range(startOf(doc, from), startOf(doc, to)), replacement);
     if (!(await v.workspace.applyEdit(edit))) throw new Error(changed);

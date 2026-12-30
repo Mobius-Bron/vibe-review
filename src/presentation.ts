@@ -1,14 +1,14 @@
 import { type Block, type Content, lines, plain, blocks } from './review';
 import type { LineCounts } from './git';
 
-export function fileCounts(before: Content, after: Content): LineCounts {
+export function fileCounts(before: Content, after: Content, file = ''): LineCounts {
   if (before === null || after === null) {
     const text = plain(before ?? after);
     let n = text.length && !text.endsWith('\n') ? 1 : 0;
     for (let i = 0; i < text.length; i++) if (text[i] === '\n') n++;
     return before === null ? { added: n, removed: 0 } : { added: 0, removed: n };
   }
-  const { added, removed } = totals(blocks(before, after));
+  const { added, removed } = totals(blocks(before, after, file));
   return { added, removed };
 }
 
@@ -36,6 +36,8 @@ export interface Totals {
 }
 
 export function totals(parts: Block[]): Totals {
+  const affected = parts[0]?.csv?.totalLines;
+  if (affected) return { added: affected, removed: affected, count: parts.length };
   let added = 0,
     removed = 0;
   for (const part of parts) {
@@ -46,6 +48,9 @@ export function totals(parts: Block[]): Totals {
 }
 
 export function removedPreview(original: string[], part: Block) {
+  if (part.csv?.column) return '  ' + part.csv.title + ' · 整列变更  ';
+  if (part.wholeReason) return '  ' + part.wholeReason + ' · 整文件审查  ';
+  if (part.csv?.preview) return '  − ' + part.csv.preview[0].slice(0, 64) + '  ';
   const first = original[part.oldStart]?.trim() || '空行';
   const preview = Array.from(first.slice(0, 120)).slice(0, 56).join('');
   return (
@@ -66,6 +71,10 @@ export interface Chunk {
   removed: number;
   rows: DiffRow[];
   skipped: number;
+  title?: string;
+  column?: boolean;
+  clipped?: boolean;
+  wholeReason?: string;
 }
 
 // Display only nearby context. Always use original hunk indices for decisions.
@@ -78,6 +87,25 @@ export function chunks(base: Content, current: Content, parts: Block[], maxRows 
     if (budget <= 0) break;
     const { oldStart: a, newStart: b, added, removed } = part;
     const rows: DiffRow[] = [];
+    if (part.csv?.preview) {
+      if (budget < 2) break;
+      const [oldText, newText] = part.csv.preview;
+      const trim = (s: string) => (s.length > 4000 ? s.slice(0, 4000) + ' …' : s);
+      rows.push([a + 1, null, '-', trim(oldText)], [null, b + 1, '+', trim(newText)]);
+      budget -= 2;
+      result.push({
+        index,
+        start: b + 1,
+        added,
+        removed,
+        rows,
+        skipped: 0,
+        title: part.csv.title,
+        column: part.csv.column,
+        clipped: oldText.length > 4000 || newText.length > 4000,
+      });
+      continue;
+    }
     const push = (old: number | null, next: number | null, type: DiffRow[2], text: string) => {
       const value = text.endsWith('\n') ? text.slice(0, -1) : text + '  〔行尾无换行〕';
       rows.push([old, next, type, value.length > 4000 ? value.slice(0, 4000) + ' …' : value]);
@@ -98,7 +126,16 @@ export function chunks(base: Content, current: Content, parts: Block[], maxRows 
     if (!skipped)
       for (let i = b + added; i < end && budget > 0; i++)
         push(a + removed + i - b - added + 1, i + 1, ' ', after[i]);
-    result.push({ index, start: b + 1, added, removed, rows, skipped });
+    result.push({
+      index,
+      start: b + 1,
+      added,
+      removed,
+      rows,
+      skipped,
+      title: part.csv?.title,
+      wholeReason: part.wholeReason,
+    });
   }
   return result;
 }

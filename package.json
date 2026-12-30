@@ -1,7 +1,7 @@
 {
   "name": "vibe-review",
   "displayName": "Vibe Review · 改动审查",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "description": "在 VS Code 中审查 AI、外部工具和手写的文件改动。逐块确认或打回，保留每轮开始前的工作。",
   "publisher": "vscodetool",
   "private": true,
