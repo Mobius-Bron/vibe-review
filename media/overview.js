@@ -213,7 +213,13 @@ function renderList() {
         input.type = 'checkbox';
         input.checked = !!f.checked;
         input.setAttribute('aria-label', '勾选 ' + f.path);
-        input.addEventListener('change', () => post('selectFile', { id: f.id }));
+        input.dataset.id = String(f.id);
+        input.addEventListener('change', () => {
+          f.checked = input.checked;
+          checkedIds = files.filter((row) => row.checked && row.state === 'pending').map((row) => row.id);
+          batchButtons();
+          post('checkList', { ids: checkedIds });
+        });
         wrap.append(input);
       }
       wrap.append(el);
@@ -269,6 +275,15 @@ function display(data) {
   title.title = f.path;
   const actions = make('div', 'actions');
   actions.append(button(data.missing || f.missing ? '查看旧文件' : '打开文件', () => post('source')));
+  if (f.canResume)
+    actions.append(
+      button(
+        '重新审查此文件',
+        () => post('resumeFile'),
+        'secondary',
+        '将此文件与 Git 暂存区重新比较，不修改内容'
+      )
+    );
   actions.append(
     button(f.state === 'conflict' ? '源代码管理' : '左右对比', () => post('compare'), 'secondary')
   );
@@ -397,6 +412,15 @@ ui.files.addEventListener('keydown', (event) => {
   }
 });
 window.addEventListener('message', ({ data }) => {
+  if (data.kind === 'checked' && data.version === version) {
+    const ids = new Set(data.ids);
+    for (const f of files) f.checked = ids.has(f.id);
+    checkedIds = data.ids;
+    for (const el of ui.files.querySelectorAll('input[type="checkbox"]'))
+      el.checked = ids.has(Number(el.dataset.id));
+    batchButtons();
+    return;
+  }
   if (data.kind === 'navigate') {
     step(data.direction, data.byFile);
     return;

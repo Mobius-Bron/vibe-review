@@ -48,7 +48,6 @@ export interface FileRow {
   fresh: boolean;
   missing?: boolean;
   staged?: boolean;
-  anchorOnly?: boolean;
   stats?: LineCounts | null;
   modified?: number;
 }
@@ -137,7 +136,7 @@ export class Store {
     return out;
   }
 
-  private async validateAnchors() {
+  private async validateAnchors(live: ReadonlyMap<string, FileRow>) {
     if (!this.checkAnchors) return;
     this.checkAnchors = false;
     const groups = new Map<Repository, string[]>();
@@ -151,8 +150,17 @@ export class Store {
       const seen = files.map((f) => this.session.anchors.get(f));
       try {
         const ids = await this.git(repo).indexIds(files);
+        const candidates = files.filter(
+          (file, i) =>
+            ids[i] === seen[i]?.id && !live.has(file) && !this.preferences.ignored(v.Uri.file(file))
+        );
+        // The Git extension can still be scanning when a persisted session loads.
+        // An absent UI row alone is not evidence that the worktree is clean.
+        const clean = await this.git(repo).cleanPaths(candidates);
         files.forEach((file, i) => {
-          if (ids[i] !== seen[i]?.id && seen[i] === this.session.anchors.get(file)) this.session.forget(file);
+          if (seen[i] !== this.session.anchors.get(file)) return;
+          if (ids[i] !== seen[i]?.id || (clean.has(file) && !docFor(v.Uri.file(file))?.isDirty))
+            this.session.forget(file);
         });
       } catch {
         this.checkAnchors = true;
@@ -336,12 +344,8 @@ export class Store {
       for (const change of untrackedChanges ?? []) add(change.uri, 'pending', true);
       for (const change of mergeChanges) add(change.uri, 'conflict');
     }
-    for (const file of this.session.anchors.keys())
-      if (!result.has(file)) {
-        add(v.Uri.file(file), 'pending');
-        const row = result.get(file);
-        if (row) row.anchorOnly = true;
-      }
+    // Review anchors are comparison data, not a source of changed file paths.
+    // In particular, a transient untracked file can disappear without any Git event.
     for (const doc of v.workspace.textDocuments) {
       if (doc.uri.scheme !== 'file' || !doc.isDirty || !this.api.getRepository(doc.uri)) continue;
       add(doc.uri, 'pending');
@@ -402,8 +406,8 @@ export class Store {
   }
 
   async rows() {
-    await this.validateAnchors();
     const rows = await this.reviewRows();
+    await this.validateAnchors(rows);
     const checks = [...rows.values()].filter(
       (r) => r.state !== 'conflict' && (r.dirty || this.session.anchors.has(key(r.uri)))
     );
@@ -413,7 +417,7 @@ export class Store {
         const s = await this.snapshot(row.uri);
         row.missing = s.current === null;
         if (!same(s.base, s.current)) row.state = 'pending';
-        else if (row.anchorOnly || this.session.anchors.get(file)?.accepted) rows.delete(file);
+        else if (this.session.anchors.get(file)?.accepted) rows.delete(file);
         else if (this.session.anchors.has(file) || (s.dirty && !same(s.disk, s.current)))
           row.state = 'reviewed';
         else if (this.repo(row.uri).state.indexChanges.some((c) => key(c.uri) === file)) row.state = 'staged';
@@ -423,6 +427,19 @@ export class Store {
           rows.delete(file);
       }
     });
+    // Check plain modifications against HEAD before publishing the list. A Git
+    // status refresh can report paths for which no line changes remain. Do not
+    // remove empty additions/deletions or staged changes cancelled in the worktree.
+    const modified = new Map(
+      [...rows].filter(
+        ([, r]) =>
+          r.state !== 'conflict' && !(r.staged && r.state === 'pending') && !r.missing && !r.fresh && !r.dirty
+      )
+    );
+    await this.countFiles(modified, () => false);
+    for (const [file, row] of modified) {
+      if (row.stats?.added === 0 && row.stats.removed === 0) rows.delete(file);
+    }
     for (const file of this.touched.keys()) if (!rows.has(file)) this.touched.delete(file);
     await inBatches([...rows.values()], async (row) => {
       const file = key(row.uri);

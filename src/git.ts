@@ -261,6 +261,23 @@ export class Git {
   }
 
   // Revalidate one round in batches instead of launching two Git processes per file.
+  async cleanPaths(files: string[]) {
+    const dirty = new Set<string>();
+    for (const names of this.batches(files)) {
+      const result = await this.read([
+        'status',
+        '--porcelain=v1',
+        '--no-renames',
+        '-z',
+        '--untracked-files=all',
+        '--',
+        ...names,
+      ]);
+      for (const row of result.toString('utf8').split('\0')) if (row) dirty.add(row.slice(3));
+    }
+    return new Set(files.filter((file) => !dirty.has(relative(this.root, file))));
+  }
+
   async indexIds(files: string[]) {
     const ids = new Map<string, string>();
     for (const names of this.batches(files)) {

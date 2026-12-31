@@ -112,9 +112,16 @@ export class ReviewTree implements v.TreeDataProvider<ReviewNode> {
 
   check(nodes: readonly ReviewNode[], checked: boolean) {
     for (const node of nodes) {
-      const files = node.kind === 'file' ? [node] : 'files' in node ? node.files : [];
+      const files =
+        node.kind === 'summary'
+          ? this.visibleFiles
+          : node.kind === 'file'
+            ? [node]
+            : 'files' in node
+              ? node.files
+              : [];
       for (const row of files) {
-        if (row.state !== 'pending') continue;
+        if (this.rows.get(key(row.uri))?.state !== 'pending') continue;
         if (checked) this.selected.add(key(row.uri));
         else this.selected.delete(key(row.uri));
       }
@@ -122,10 +129,16 @@ export class ReviewTree implements v.TreeDataProvider<ReviewNode> {
   }
   private checkbox(item: v.TreeItem, files: FileRow[]) {
     const pending = files.filter((f) => f.state === 'pending');
-    if (pending.length)
-      item.checkboxState = pending.every((f) => this.selected.has(key(f.uri)))
-        ? v.TreeItemCheckboxState.Checked
-        : v.TreeItemCheckboxState.Unchecked;
+    if (!pending.length) return;
+    const selected = pending.filter((f) => this.selected.has(key(f.uri))).length;
+    const all = selected === pending.length;
+    const scope = files.length === 1 ? path.basename(key(files[0].uri)) : pending.length + ' 个待审文件';
+    const tooltip = (all ? '取消勾选 ' : '勾选 ') + scope + '（已选 ' + selected + '）';
+    item.checkboxState = {
+      state: all ? v.TreeItemCheckboxState.Checked : v.TreeItemCheckboxState.Unchecked,
+      tooltip,
+      accessibilityInformation: { label: tooltip },
+    };
   }
 
   private directories(files: FileRow[]) {
@@ -173,7 +186,12 @@ export class ReviewTree implements v.TreeDataProvider<ReviewNode> {
       const item = this.getTreeItem(node);
       if (node.kind === 'file') {
         item.collapsibleState = v.TreeItemCollapsibleState.None;
-        item.contextValue = node.state === 'pending' ? 'sourcePending' : 'sourceFile';
+        item.contextValue =
+          node.state === 'pending'
+            ? 'sourcePending'
+            : node.state === 'reviewed' && this.store.session.anchors.has(key(node.uri))
+              ? 'sourceHeld'
+              : 'sourceFile';
       }
       return item;
     },
@@ -222,6 +240,7 @@ export class ReviewTree implements v.TreeDataProvider<ReviewNode> {
       const item = new v.TreeItem('改动总览');
       item.id = 'overview';
       const visible = this.groups.flatMap((g) => g.files);
+      this.checkbox(item, visible);
       item.description = countLabel(visible) + ' · ' + visible.length + ' 文件';
       item.iconPath = new v.ThemeIcon('diff-multiple', new v.ThemeColor('textLink.foreground'));
       item.command = action('overview', '打开改动总览');
@@ -229,7 +248,7 @@ export class ReviewTree implements v.TreeDataProvider<ReviewNode> {
         node.total +
         ' 个文件 · ' +
         node.pending +
-        ' 待审\n当前列表相对 HEAD 的增删行数，含已暂存和未保存的内容。点击查看待审总览。';
+        ' 待审\n勾选左侧复选框全选或取消全选待审文件，点击文字打开总览。';
       return item;
     }
     if (node.kind === 'group') {
@@ -287,7 +306,8 @@ export class ReviewTree implements v.TreeDataProvider<ReviewNode> {
         ? '相对 HEAD · 新增 ' + node.stats.added + ' 行，删除 ' + node.stats.removed + ' 行'
         : countLabel([node])) +
       '\n' +
-      (node.missing ? '查看删除前的只读内容' : '打开源文件');
+      (node.missing ? '查看删除前的只读内容' : '打开源文件') +
+      (node.state === 'reviewed' ? '\n本轮开始前的改动已受保护。可右键选择“重新审查此文件”。' : '');
     item.command = action('source', '打开文件', node.uri);
     return item;
   }
@@ -446,8 +466,7 @@ export class Editors implements v.CodeLensProvider, v.TextDocumentContentProvide
     const empty = doc.uri.scheme === scheme && ['empty', 'deleted'].includes(doc.uri.query);
     if (doc.uri.scheme !== 'file' && !empty) return [];
     const uri = empty ? fileUri(doc.uri) : doc.uri;
-    if (!this.tree.rows.has(key(uri)) && !doc.isDirty && !this.store.session.anchors.has(key(uri))) return [];
-    if (this.tree.rows.get(key(uri))?.state === 'conflict') return [];
+    if (this.tree.rows.get(key(uri))?.state !== 'pending') return [];
     try {
       const s = await this.store.snapshot(uri);
       if (cancel.isCancellationRequested || doc.isClosed || (s.current === null) !== empty) return [];

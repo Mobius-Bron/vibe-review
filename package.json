@@ -1,7 +1,7 @@
 {
   "name": "vibe-review",
   "displayName": "Vibe Review · 改动审查",
-  "version": "0.7.2",
+  "version": "0.7.3",
   "description": "在 VS Code 中审查 AI、外部工具和手写的文件改动。逐块确认或打回，保留每轮开始前的工作。",
   "publisher": "vscodetool",
   "private": true,
@@ -238,7 +238,7 @@
         "command": "vibeReview.selectAll",
         "title": "全选待审文件",
         "category": "Vibe Review",
-        "icon": "$(check-all)"
+        "icon": "$(checklist)"
       },
       {
         "command": "vibeReview.selectNone",
@@ -305,6 +305,12 @@
         "title": "打回全部待审文件（全部否决并备份）",
         "icon": "$(discard)",
         "category": "Vibe Review"
+      },
+      {
+        "command": "vibeReview.resumeFile",
+        "title": "重新审查此文件",
+        "category": "Vibe Review",
+        "icon": "$(history)"
       }
     ],
     "viewsContainers": {
@@ -393,6 +399,10 @@
         {
           "command": "vibeReview.selectFile",
           "when": "false"
+        },
+        {
+          "command": "vibeReview.resumeFile",
+          "when": "false"
         }
       ],
       "view/title": [
@@ -458,7 +468,7 @@
         },
         {
           "command": "vibeReview.selectNone",
-          "when": "(view == vibeReview.files || view == vibeReview.explorer) && vibeReview.hasRepo && vibeReview.selected",
+          "when": "(view == vibeReview.files || view == vibeReview.explorer) && vibeReview.selected && !vibeReview.allSelected",
           "group": "selection@3"
         },
         {
@@ -468,8 +478,8 @@
         },
         {
           "command": "vibeReview.selectAll",
-          "when": "(view == vibeReview.files || view == vibeReview.explorer) && vibeReview.hasRepo",
-          "group": "selection@1"
+          "when": "(view == vibeReview.files || view == vibeReview.explorer) && vibeReview.hasPending && !vibeReview.allSelected",
+          "group": "navigation@0"
         },
         {
           "command": "vibeReview.toggleTree",
@@ -540,6 +550,11 @@
           "command": "vibeReview.next",
           "when": "(view == vibeReview.files || view == vibeReview.explorer) && vibeReview.hasPending",
           "group": "jump@4"
+        },
+        {
+          "command": "vibeReview.selectNone",
+          "when": "(view == vibeReview.files || view == vibeReview.explorer) && vibeReview.allSelected",
+          "group": "navigation@0"
         }
       ],
       "view/item/context": [
@@ -555,12 +570,12 @@
         },
         {
           "command": "vibeReview.open",
-          "when": "view == vibeReview.explorer && (viewItem == sourceFile || viewItem == sourcePending)",
+          "when": "view == vibeReview.explorer && (viewItem == sourceFile || viewItem == sourceHeld || viewItem == sourcePending)",
           "group": "open@1"
         },
         {
           "command": "vibeReview.compare",
-          "when": "view == vibeReview.explorer && (viewItem == sourceFile || viewItem == sourcePending)",
+          "when": "view == vibeReview.explorer && (viewItem == sourceFile || viewItem == sourceHeld || viewItem == sourcePending)",
           "group": "open@2"
         },
         {
@@ -605,12 +620,12 @@
         },
         {
           "command": "vibeReview.inline",
-          "when": "(view == vibeReview.files || view == vibeReview.explorer) && vibeReview.hasRepo && (viewItem == pending || (viewItem == sourceFile || viewItem == sourcePending) || viewItem == pendingDeleted || viewItem == reviewed || viewItem == staged)",
+          "when": "(view == vibeReview.files || view == vibeReview.explorer) && vibeReview.hasRepo && (viewItem == pending || (viewItem == sourceFile || viewItem == sourceHeld || viewItem == sourcePending) || viewItem == pendingDeleted || viewItem == reviewed || viewItem == staged)",
           "group": "open@0"
         },
         {
           "command": "vibeReview.ignore",
-          "when": "(view == vibeReview.files || view == vibeReview.explorer) && vibeReview.hasRepo && (viewItem == pending || (viewItem == sourceFile || viewItem == sourcePending) || viewItem == pendingDeleted || viewItem == reviewed || viewItem == staged)",
+          "when": "(view == vibeReview.files || view == vibeReview.explorer) && vibeReview.hasRepo && (viewItem == pending || (viewItem == sourceFile || viewItem == sourceHeld || viewItem == sourcePending) || viewItem == pendingDeleted || viewItem == reviewed || viewItem == staged)",
           "group": "ignore@1"
         },
         {
@@ -622,6 +637,16 @@
           "command": "vibeReview.restoreSnapshot",
           "when": "view == vibeReview.history && (viewItem == checkpoint || viewItem == checkpointFile)",
           "group": "recover@1"
+        },
+        {
+          "command": "vibeReview.resumeFile",
+          "when": "(view == vibeReview.files || view == vibeReview.explorer) && (viewItem == sourceHeld || viewItem == reviewed || viewItem == reviewedDeleted)",
+          "group": "inline@0"
+        },
+        {
+          "command": "vibeReview.selectFile",
+          "when": "(view == vibeReview.files || view == vibeReview.explorer) && (viewItem == sourcePending || viewItem == pending || viewItem == pendingDeleted)",
+          "group": "select@0"
         }
       ],
       "editor/title": [

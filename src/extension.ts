@@ -102,6 +102,7 @@ class Workbench {
     });
     this.status.command = 'vibeReview.show';
     for (const view of [this.view, this.explorer]) {
+      let lastSelection: string[] = [];
       context.subscriptions.push(
         view.onDidChangeCheckboxState((e) => {
           for (const [node, state] of e.items)
@@ -109,9 +110,15 @@ class Workbench {
           this.selectionChanged();
         }),
         view.onDidChangeSelection((e) => {
-          if (e.selection.length < 2) return;
+          const nodes = e.selection.filter(
+            (n) => n.kind === 'file' || n.kind === 'directory' || n.kind === 'group'
+          );
+          const ids = nodes.map((n) => this.tree.getTreeItem(n).id!);
+          if (ids.length === lastSelection.length && ids.every((id, i) => id === lastSelection[i])) return;
+          lastSelection = ids;
+          if (nodes.length < 2) return;
           this.tree.selected.clear();
-          this.tree.check(e.selection, true);
+          this.tree.check(nodes, true);
           this.selectionChanged();
         })
       );
@@ -211,6 +218,11 @@ class Workbench {
         if (d.uri.scheme === 'file') this.schedule();
       }),
       v.workspace.onDidChangeWorkspaceFolders(() => this.schedule(true)),
+      v.window.onDidChangeWindowState(({ focused }) => {
+        if (focused && (this.tree.rows.size || this.store.session.anchors.size)) {
+          for (const repo of this.repos.keys()) this.afterDiskChange(repo.rootUri);
+        }
+      }),
       v.workspace.onDidChangeConfiguration((e) => {
         if (e.affectsConfiguration('vibeReview')) {
           this.store.preferences.reset();
@@ -329,7 +341,8 @@ class Workbench {
       return count;
     });
     command('closeOthers', () => this.closeOthers());
-    command('selectAll', () => {
+    command('selectAll', async () => {
+      if (!this.tree.rows.size) await this.render();
       this.tree.check(this.tree.visibleFiles, true);
       return this.selectionChanged();
     });
@@ -347,6 +360,22 @@ class Workbench {
       if (row) this.tree.check([row], !this.tree.selected.has(file));
       return this.selectionChanged();
     });
+    command(
+      'resumeFile',
+      async (arg) => {
+        const uri = target(arg).uri;
+        const file = key(uri);
+        if (this.tree.rows.get(file)?.state !== 'reviewed' || !this.store.session.anchors.has(file)) {
+          this.notice('当前文件没有可解除的本轮保留记录。');
+          return false;
+        }
+        this.store.session.forget(file);
+        await this.render();
+        this.notice('已重新与 Git 暂存区比较 · ' + basename(file));
+        return true;
+      },
+      true
+    );
     command('setSelection', (arg) => {
       if (!Array.isArray(arg)) return;
       const selected = new Set(arg.filter((x) => x instanceof v.Uri).map(key));
@@ -473,7 +502,7 @@ class Workbench {
   private selectionChanged() {
     this.tree.didChange.fire();
     this.updateTitles();
-    this.overview.update();
+    this.overview.syncSelection();
     return this.tree.chosen.length;
   }
 
@@ -512,7 +541,7 @@ class Workbench {
     this.timer = setTimeout(() => void this.render().catch((e) => console.error('Vibe Review', e)), 250);
   }
 
-  // A document can reload from disk before vscode.git has installed its file watchers.
+  // Catch early disk reloads and external commits made while the window was in the background.
   private afterDiskChange(uri: v.Uri) {
     if (uri.scheme !== 'file' || !v.workspace.getConfiguration('git').get('autorefresh', true)) return;
     const repo = this.store.api.getRepository(uri);
@@ -586,6 +615,7 @@ class Workbench {
     const selected = this.tree.chosen.length;
     if (selected) this.explorer.description = this.view.description = '已选 ' + selected + ' / ' + total;
     void v.commands.executeCommand('setContext', 'vibeReview.selected', selected > 0);
+    void v.commands.executeCommand('setContext', 'vibeReview.allSelected', total > 0 && selected === total);
     void v.commands.executeCommand('setContext', 'vibeReview.treeLayout', this.tree.treeLayout);
     void v.commands.executeCommand('setContext', 'vibeReview.recent', this.tree.recent);
     this.view.badge = total ? { value: total, tooltip: total + ' 个文件待审' } : undefined;

@@ -92,6 +92,11 @@ export class Overview implements v.Disposable {
   navigate(direction: number, byFile: boolean) {
     this.send({ kind: 'navigate', direction, byFile });
   }
+  syncSelection() {
+    // Selection changes must not invalidate subsequent clicks on the same list.
+    const ids = this.rows.flatMap((row, i) => (this.tree.selected.has(key(row.uri)) ? [i] : []));
+    this.send({ kind: 'checked', version: this.version, ids });
+  }
   dispose() {
     this.panel?.dispose();
     this.stats.clear();
@@ -154,11 +159,6 @@ export class Overview implements v.Disposable {
     }
     if (msg.action === 'refresh') return v.commands.executeCommand('vibeReview.refresh');
     if (msg.action === 'sort') return v.commands.executeCommand('vibeReview.toggleSort');
-    if (msg.action === 'selectFile' && msg.version === this.version && typeof msg.id === 'number') {
-      const row = this.rows[msg.id];
-      if (row?.state === 'pending') return v.commands.executeCommand('vibeReview.selectFile', row.uri);
-      return;
-    }
     if (msg.action === 'checkList' && msg.version === this.version && Array.isArray(msg.ids)) {
       const ids = new Set(msg.ids);
       return v.commands.executeCommand(
@@ -204,6 +204,8 @@ export class Overview implements v.Disposable {
         row.uri
       );
     if (msg.action === 'source') return v.commands.executeCommand('vibeReview.source', row.uri, msg.line);
+    if (msg.action === 'resumeFile' && row.state === 'reviewed')
+      return v.commands.executeCommand('vibeReview.resumeFile', row.uri);
     if (
       row.state !== 'pending' ||
       this.selected !== key(row.uri) ||
@@ -239,6 +241,7 @@ export class Overview implements v.Disposable {
     const files = this.rows.map((row, id) => ({
       id,
       checked: this.tree.selected.has(key(row.uri)),
+      canResume: row.state === 'reviewed' && this.store.session.anchors.has(key(row.uri)),
       name: path.basename(key(row.uri)),
       category: changeKind(row),
       path: v.workspace.asRelativePath(row.uri, true).split(path.sep).join('/'),

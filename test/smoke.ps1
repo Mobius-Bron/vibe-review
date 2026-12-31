@@ -1,4 +1,4 @@
-param([string]$TempRoot=(Join-Path $PSScriptRoot '..\.vscode-test'),[switch]$Features,[string]$ExtensionPath)
+param([string]$TempRoot=(Join-Path $PSScriptRoot '..\.vscode-test'),[switch]$Features,[string]$ExtensionPath,[switch]$AfterCommit)
 $ErrorActionPreference='Stop'
 $extension=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 if($ExtensionPath){$extension=(Resolve-Path -LiteralPath $ExtensionPath).Path}
@@ -24,6 +24,10 @@ Invoke-ProbeGit add .
 Invoke-ProbeGit -c user.name=ReviewTest -c user.email=review@example.invalid -c commit.gpgSign=false -c core.hooksPath=.empty-hooks commit -qm initial
 $argsList=@("--user-data-dir=`"$base\state`"","--extensions-dir=`"$base\extensions`"","--extensionDevelopmentPath=`"$extension`"","--extensionTestsPath=`"$PSScriptRoot\host.cjs`"","--disable-workspace-trust","--disable-updates","--disable-telemetry","--skip-welcome","--skip-release-notes","--new-window","`"$folder`"")
 Write-Output "Test data: $base"
+if($AfterCommit) {
+  if($Features){throw 'Run the scenarios separately.'}
+  $argsList=$argsList.Replace('host.cjs','afterCommit.cjs')
+}
 if($Features) {
   $argsList=$argsList.Replace('host.cjs','features.cjs')
 }
