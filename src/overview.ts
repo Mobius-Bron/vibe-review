@@ -1,7 +1,7 @@
 import * as v from 'vscode';
 import * as path from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { blocks } from './review';
+import { blocks, type Anchor } from './review';
 import { readDisk, token } from './git';
 import { categories, changeKind } from './groups';
 import { chunks, totals, type Totals } from './presentation';
@@ -275,8 +275,20 @@ export class Overview implements v.Disposable {
   private async scan(version: number) {
     const rows = this.rows;
     const pending = rows.map((row, id) => ({ row, id })).filter((x) => x.row.state === 'pending');
+    let versions = new Map<string, Anchor>();
     for (let i = 0; i < pending.length; i += 4) {
       if (version !== this.version || !this.panel?.visible) return;
+      if (i % 48 === 0) {
+        const paths = pending
+          .slice(i, i + 48)
+          .filter(
+            ({ row }) =>
+              !(row.fresh && !row.dirty && !row.staged) && !this.store.session.anchors.has(key(row.uri))
+          )
+          .map(({ row }) => key(row.uri));
+        versions = await this.store.indexVersions(paths).catch(() => new Map<string, Anchor>());
+        if (version !== this.version || !this.panel?.visible) return;
+      }
       const list = await Promise.all(
         pending.slice(i, i + 4).map(async ({ row, id }) => {
           try {
@@ -289,7 +301,7 @@ export class Overview implements v.Disposable {
                 this.stats.set(key(row.uri), { stamp: token('missing', null, disk, disk), value });
               return { id, value };
             }
-            const s = await this.store.snapshot(row.uri);
+            const s = await this.store.snapshot(row.uri, false, versions.get(key(row.uri)));
             const file = key(row.uri),
               cached = this.stats.get(file);
             const value = cached?.stamp === s.stamp ? cached.value : totals(changes(s));

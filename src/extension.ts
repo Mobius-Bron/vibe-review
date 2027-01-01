@@ -70,11 +70,12 @@ class Workbench {
   private readonly view: v.TreeView<ReviewNode>;
   private readonly explorer: v.TreeView<ReviewNode>;
   private readonly status = v.window.createStatusBarItem('vibeReview.status', v.StatusBarAlignment.Left, 45);
-  private readonly repos = new Map<Repository, v.Disposable>();
+  private readonly repos = new Map<string, v.Disposable>();
   private timer?: NodeJS.Timeout;
-  private readonly reloadTimers = new Map<Repository, NodeJS.Timeout>();
-  private generation = 0;
-  private latestRender?: Promise<void>;
+  private readonly reloadTimers = new Map<string, NodeJS.Timeout>();
+  private running?: Promise<void>;
+  private queued?: Promise<void>;
+  private decisions = 0;
   private counting?: { rows: ReviewTree['rows']; done: Promise<void> };
   private busy = false;
   private disposed = false;
@@ -125,9 +126,9 @@ class Workbench {
     }
     this.status.name = 'Vibe Review · 侧栏文件列表';
     const attach = (repo: Repository) => {
-      this.repos.get(repo)?.dispose();
+      this.repos.get(repo.rootUri.fsPath)?.dispose();
       this.repos.set(
-        repo,
+        repo.rootUri.fsPath,
         repo.state.onDidChange(() => this.schedule(true))
       );
       this.schedule(true);
@@ -194,10 +195,11 @@ class Workbench {
       }),
       api.onDidOpenRepository(attach),
       api.onDidCloseRepository((repo) => {
-        clearTimeout(this.reloadTimers.get(repo));
-        this.reloadTimers.delete(repo);
-        this.repos.get(repo)?.dispose();
-        this.repos.delete(repo);
+        const root = repo.rootUri.fsPath;
+        clearTimeout(this.reloadTimers.get(root));
+        this.reloadTimers.delete(root);
+        this.repos.get(root)?.dispose();
+        this.repos.delete(root);
         // Closing a repository during host shutdown must not erase persisted decisions.
         this.schedule(true);
       }),
@@ -220,7 +222,7 @@ class Workbench {
       v.workspace.onDidChangeWorkspaceFolders(() => this.schedule(true)),
       v.window.onDidChangeWindowState(({ focused }) => {
         if (focused && (this.tree.rows.size || this.store.session.anchors.size)) {
-          for (const repo of this.repos.keys()) this.afterDiskChange(repo.rootUri);
+          for (const repo of api.repositories) this.afterDiskChange(repo.rootUri);
         }
       }),
       v.workspace.onDidChangeConfiguration((e) => {
@@ -241,7 +243,7 @@ class Workbench {
       context.subscriptions.push(
         v.commands.registerCommand('vibeReview.' + id, async (arg: Argument, line?: number) => {
           if (exclusive && this.busy) {
-            this.notice('正在处理上一处改动，请稍候。');
+            void v.window.showInformationMessage('Vibe Review · 上一次操作尚未完成，请稍后重试。');
             return;
           }
           if (exclusive) this.busy = true;
@@ -546,11 +548,12 @@ class Workbench {
     if (uri.scheme !== 'file' || !v.workspace.getConfiguration('git').get('autorefresh', true)) return;
     const repo = this.store.api.getRepository(uri);
     if (!repo) return;
-    clearTimeout(this.reloadTimers.get(repo));
+    const root = repo.rootUri.fsPath;
+    clearTimeout(this.reloadTimers.get(root));
     this.reloadTimers.set(
-      repo,
+      root,
       setTimeout(() => {
-        this.reloadTimers.delete(repo);
+        this.reloadTimers.delete(root);
         void repo.status().catch((e) => console.warn('Vibe Review · Git 刷新失败', e));
       }, 850)
     );
@@ -558,11 +561,26 @@ class Workbench {
 
   private render(): Promise<void> {
     clearTimeout(this.timer);
-    this.latestRender = this.renderGeneration(++this.generation);
-    return this.latestRender;
+    // Keep at most one scan and one follow-up. A continuous stream of Git events
+    // must neither launch parallel scans nor keep a command waiting forever.
+    if (this.queued) return this.queued;
+    if (this.running) {
+      this.queued = this.running
+        .catch(() => {})
+        .then(() => {
+          this.queued = undefined;
+          return this.render();
+        });
+      return this.queued;
+    }
+    if (this.disposed) return Promise.resolve();
+    this.running = this.scan().finally(() => {
+      this.running = undefined;
+    });
+    return this.running;
   }
 
-  private async renderGeneration(id: number): Promise<void> {
+  private async scan(): Promise<void> {
     await this.history.sync();
     if (this.scope !== this.store.scope()) {
       this.tree.selected.clear();
@@ -571,11 +589,30 @@ class Workbench {
       this.tree.treeLayout = options.tree;
       this.tree.recent = options.recent;
     }
+    const revision = this.decisions;
     const rows = await this.store.rows();
     if (this.disposed) return;
-    // A Git event can supersede an explicit refresh while text eligibility is checked.
-    // A command waiting for the list must observe the newer result.
-    if (id !== this.generation) return this.latestRender;
+    if (this.scope !== this.store.scope() || revision !== this.decisions) {
+      // A decision or a branch change supersedes this scan. Refresh from the
+      // new baseline, never put a confirmed file back from stale results.
+      if (!this.queued) this.schedule();
+      return;
+    }
+    await this.publish(rows);
+  }
+
+  private async confirmed(files: string[]) {
+    if (!files.length) return this.render();
+    this.decisions++;
+    const remaining = new Map(this.tree.rows);
+    for (const file of files) remaining.delete(file);
+    // The decision was validated against this exact revision. Publish it before
+    // scanning the rest of the workspace, then pick up any concurrent edits.
+    this.schedule();
+    await this.publish(remaining);
+  }
+
+  private async publish(rows: Map<string, FileRow>) {
     this.tree.setRows(rows);
     if (this.view.visible || this.explorer.visible) void this.countFiles();
     this.editors.lenses.fire();
@@ -584,7 +621,7 @@ class Workbench {
     await this.history.persist();
     await this.inline.sync();
     await this.editors.syncOpen();
-    if (id === this.generation && !this.disposed) await this.highlights.paint(this.tree.rows);
+    if (!this.disposed) await this.highlights.paint(this.tree.rows);
   }
 
   private countFiles() {
@@ -643,14 +680,14 @@ class Workbench {
       this.notice('没有待确认的改动。');
       return { accepted: 0, skipped: 0 };
     }
-    const result = await v.window.withProgress(
+    const { files, ...result } = await v.window.withProgress(
       {
-        location: v.ProgressLocation.Window,
+        location: rows.length > 20 ? v.ProgressLocation.Notification : v.ProgressLocation.Window,
         title: '正在确认 ' + rows.length + ' 个文件',
       },
       () => this.store.acceptBatch(rows, subset?.expected)
     );
-    await this.render();
+    await this.confirmed(files);
     if (result.skipped) {
       void v.window.showWarningMessage(
         '已确认 ' +
@@ -802,8 +839,11 @@ class Workbench {
     if (same(s.base, s.current)) throw new Error('没有待审的文本改动。');
     const block = whole ? undefined : findBlock(s, index);
     if (block?.wholeReason) throw new Error(block.wholeReason + '。请核对后使用“确认本文件”或“打回本文件”。');
+    let complete = false;
     if (accept) {
-      this.store.session.accept(file, { id: s.id, text: advance(s.base, s.current, block) });
+      const text = advance(s.base, s.current, block);
+      this.store.session.accept(file, { id: s.id, text });
+      complete = same(text, s.current);
       this.notice(
         '已确认' +
           (whole ? '整个文件' : block?.csv?.column ? '整列改动' : '此处改动') +
@@ -811,7 +851,8 @@ class Workbench {
           basename(file)
       );
     } else if (!(await this.reject(s, block))) return false;
-    await this.render();
+    if (complete) await this.confirmed([file]);
+    else await this.render();
     if (inline && index !== undefined) this.inline.advance(uri, index);
     return true;
   }

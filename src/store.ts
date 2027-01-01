@@ -85,7 +85,9 @@ export class Store {
   private savedCounts = new Map<string, LineCounts | null>();
   private readonly touched = new Map<string, number>();
   private readonly mtimes = new Map<string, number>();
-  private readonly clients = new WeakMap<Repository, Git>();
+  // vscode.git can return a different facade on every getRepository() call.
+  // Use one client per working tree for batching and immutable blob caches.
+  private readonly clients = new Map<string, Git>();
   private diskText = new Map<string, boolean>();
   private gitText = new Map<string, boolean>();
   touch(uri: v.Uri) {
@@ -116,21 +118,28 @@ export class Store {
       this.api.repositories.map((r) => [r.rootUri.fsPath, r.state.HEAD?.commit || '']).sort()
     );
   }
-  indexVersion(uri: v.Uri, fresh = false) {
-    if (this.preferences.ignored(uri)) throw new Error('已按忽略规则跳过文件。');
-    return this.index(this.repo(uri), uri, fresh);
-  }
-  async indexIds(files: string[]) {
-    const repos = new Map<Repository, string[]>(),
-      out = new Map<string, string>();
+  private grouped(files: Iterable<string>) {
+    const repos = new Map<Git, string[]>();
     for (const file of files) {
       const repo = this.api.getRepository(v.Uri.file(file));
       if (!repo) continue;
-      if (!repos.has(repo)) repos.set(repo, []);
-      repos.get(repo)!.push(file);
+      const git = this.git(repo);
+      if (!repos.has(git)) repos.set(git, []);
+      repos.get(git)!.push(file);
     }
-    for (const [repo, paths] of repos) {
-      const ids = await this.git(repo).indexIds(paths);
+    return repos;
+  }
+  async indexVersions(files: string[]) {
+    const out = new Map<string, Anchor>();
+    for (const [git, paths] of this.grouped(files)) {
+      for (const [file, anchor] of await git.versions(paths)) out.set(file, anchor);
+    }
+    return out;
+  }
+  async indexIds(files: string[]) {
+    const out = new Map<string, string>();
+    for (const [git, paths] of this.grouped(files)) {
+      const ids = await git.indexIds(paths);
       paths.forEach((p, i) => out.set(p, ids[i]));
     }
     return out;
@@ -139,24 +148,18 @@ export class Store {
   private async validateAnchors(live: ReadonlyMap<string, FileRow>) {
     if (!this.checkAnchors) return;
     this.checkAnchors = false;
-    const groups = new Map<Repository, string[]>();
-    for (const file of this.session.anchors.keys()) {
-      const repo = this.api.getRepository(v.Uri.file(file));
-      if (!repo) continue;
-      if (!groups.has(repo)) groups.set(repo, []);
-      groups.get(repo)!.push(file);
-    }
-    for (const [repo, files] of groups) {
+    const groups = this.grouped(this.session.anchors.keys());
+    for (const [git, files] of groups) {
       const seen = files.map((f) => this.session.anchors.get(f));
       try {
-        const ids = await this.git(repo).indexIds(files);
+        const ids = await git.indexIds(files);
         const candidates = files.filter(
           (file, i) =>
             ids[i] === seen[i]?.id && !live.has(file) && !this.preferences.ignored(v.Uri.file(file))
         );
         // The Git extension can still be scanning when a persisted session loads.
         // An absent UI row alone is not evidence that the worktree is clean.
-        const clean = await this.git(repo).cleanPaths(candidates);
+        const clean = await git.cleanPaths(candidates);
         files.forEach((file, i) => {
           if (seen[i] !== this.session.anchors.get(file)) return;
           if (ids[i] !== seen[i]?.id || (clean.has(file) && !docFor(v.Uri.file(file))?.isDirty))
@@ -177,10 +180,11 @@ export class Store {
   }
 
   private git(repo: Repository) {
-    let git = this.clients.get(repo);
+    const root = repo.rootUri.fsPath;
+    let git = this.clients.get(root);
     if (!git || git.executable !== this.api.git.path) {
-      git = new Git(this.api.git.path, repo.rootUri.fsPath);
-      this.clients.set(repo, git);
+      git = new Git(this.api.git.path, root);
+      this.clients.set(root, git);
     }
     return git;
   }
@@ -204,7 +208,7 @@ export class Store {
   // The file list measures the whole change from HEAD. Review actions only move the session baseline.
   async countFiles(rows: Map<string, FileRow>, cancelled: () => boolean) {
     const saved = this.savedCounts;
-    const tracked = new Map<Repository, FileRow[]>(),
+    const tracked = new Map<Git, FileRow[]>(),
       local: FileRow[] = [];
     for (const row of rows.values()) {
       const file = key(row.uri);
@@ -221,17 +225,18 @@ export class Store {
         local.push(row);
         continue;
       }
-      if (!tracked.has(repo)) tracked.set(repo, []);
-      tracked.get(repo)!.push(row);
+      const git = this.git(repo);
+      if (!tracked.has(git)) tracked.set(git, []);
+      tracked.get(git)!.push(row);
     }
     const record = (row: FileRow, value: LineCounts | null) => {
       row.stats = value;
       if (!row.dirty && !cancelled()) saved.set(key(row.uri), value);
     };
-    for (const [repo, batch] of tracked) {
+    for (const [git, batch] of tracked) {
       if (cancelled()) return;
       try {
-        const counts = await this.git(repo).numstat(batch.map((r) => key(r.uri)));
+        const counts = await git.numstat(batch.map((r) => key(r.uri)));
         batch.forEach((row, i) => record(row, counts[i]));
       } catch {
         for (const row of batch) row.stats = null;
@@ -265,7 +270,7 @@ export class Store {
     return promise;
   }
 
-  async snapshot(uri: v.Uri, fresh = false): Promise<Snapshot> {
+  async snapshot(uri: v.Uri, fresh = false, version?: Anchor): Promise<Snapshot> {
     if (this.preferences.ignored(uri)) throw new Error('已按忽略规则跳过文件。');
     if (this.gitText.get(key(uri)) === false) throw new UnsupportedContent('该文件不参与文本审查。');
     const repo = this.repo(uri);
@@ -273,7 +278,7 @@ export class Store {
       root = repo.rootUri.fsPath;
     const cached = this.session.anchors.get(file);
     const [git, disk] = await Promise.all([
-      !fresh && cached ? cached : this.index(repo, uri, fresh),
+      version ?? (!fresh && cached ? cached : this.index(repo, uri, fresh)),
       readDisk(root, file),
     ]);
     let anchor = this.session.anchors.get(file);
@@ -362,7 +367,7 @@ export class Store {
     const rows = this.rawRows(previous);
     const disk = this.diskText,
       git = this.gitText;
-    const tasks = new Map<Repository, string[]>();
+    const tasks = new Map<Git, string[]>();
     const heads = new Set<string>();
     await inBatches([...rows.values()], async (row) => {
       const file = key(row.uri),
@@ -390,13 +395,14 @@ export class Store {
         return;
       }
       if (!git.has(file)) {
-        if (!tasks.has(repo)) tasks.set(repo, []);
-        tasks.get(repo)!.push(file);
+        const client = this.git(repo);
+        if (!tasks.has(client)) tasks.set(client, []);
+        tasks.get(client)!.push(file);
         if (repo.state.HEAD?.commit && (row.staged || row.state === 'conflict')) heads.add(file);
       }
     });
-    for (const [repo, files] of tasks) {
-      const excluded = await this.git(repo).excludedFiles(files, heads);
+    for (const [client, files] of tasks) {
+      const excluded = await client.excludedFiles(files, heads);
       for (const file of files) {
         git.set(file, !excluded.has(file));
         if (excluded.has(file)) rows.delete(file);
@@ -461,6 +467,16 @@ export class Store {
     this.invalidate();
   }
 
+  // Limit the lifetime of decoded blobs. A failed/missing bulk lookup falls
+  // back to the strict single-file reader, never to an empty baseline.
+  private async withVersions(files: FileRow[], fn: (row: FileRow, anchor?: Anchor) => Promise<void>) {
+    for (let i = 0; i < files.length; i += 48) {
+      const batch = files.slice(i, i + 48);
+      const versions = await this.indexVersions(batch.map((r) => key(r.uri)));
+      await inBatches(batch, (row) => fn(row, versions.get(key(row.uri))));
+    }
+  }
+
   // Only compare the selected revisions. Never write files or stage anything here.
   async acceptBatch(rows: FileRow[], expected: ReadonlyMap<string, string> = new Map()) {
     const selected = rows.filter((row) => row.state === 'pending');
@@ -469,18 +485,20 @@ export class Store {
       string,
       { uri: v.Uri; version?: number; disk: string; anchor: Anchor; previous?: Anchor }
     >();
-    const repos = new Map<Repository, string[]>();
+    const repos = new Map<Git, string[]>();
     const skipped = new Set<string>();
     let chars = 0;
-    await inBatches(selected, async (row) => {
+    await this.withVersions(selected, async (row, version) => {
       const file = key(row.uri);
       try {
-        const s = await this.snapshot(row.uri);
+        const previous = this.session.anchors.get(file);
+        if (previous && previous.id !== version?.id) throw new Error(changed);
+        const s = await this.snapshot(row.uri, true, version);
         assertFresh(s, expected.get(file));
         if (same(s.base, s.current)) return;
         chars += s.current?.length ?? 0;
         if (chars > 16 * 1024 * 1024) return;
-        const repo = this.repo(row.uri);
+        const repo = this.git(this.repo(row.uri));
         if (!repos.has(repo)) repos.set(repo, []);
         repos.get(repo)!.push(file);
         candidates.set(file, {
@@ -488,7 +506,7 @@ export class Store {
           version: s.version,
           disk: token(s.disk),
           anchor: { id: s.id, text: s.current },
-          previous: this.session.anchors.get(file),
+          previous,
         });
       } catch {
         skipped.add(file);
@@ -496,16 +514,13 @@ export class Store {
     });
     if (chars > 16 * 1024 * 1024) throw new Error('本次内容超过 16M 字符，未确认任何文件。');
     for (const [repo, files] of repos) {
-      const ids = await this.git(repo).indexIds(files);
+      const ids = await repo.indexIds(files);
       await inBatches(
         files.map((file, i) => ({ file, id: ids[i] })),
         async ({ file, id }) => {
           const candidate = candidates.get(file)!;
           try {
-            if (
-              candidate.anchor.id !== id ||
-              candidate.disk !== token(await readDisk(repo.rootUri.fsPath, file))
-            )
+            if (candidate.anchor.id !== id || candidate.disk !== token(await readDisk(repo.root, file)))
               skipped.add(file);
           } catch {
             skipped.add(file);
@@ -524,7 +539,7 @@ export class Store {
       if (!skipped.has(file)) accepted.set(file, c.anchor);
     }
     this.session.acceptMany(accepted);
-    return { accepted: accepted.size, skipped: skipped.size };
+    return { accepted: accepted.size, skipped: skipped.size, files: [...accepted.keys()] };
   }
 
   async start() {
@@ -536,9 +551,9 @@ export class Store {
     const snapshots = new Map<string, Anchor>();
     const skipped: string[] = [];
     let size = 0;
-    await inBatches(files, async (row) => {
+    await this.withVersions(files, async (row, version) => {
       try {
-        const s = await this.snapshot(row.uri, true);
+        const s = await this.snapshot(row.uri, true, version);
         assertFresh(s);
         size += s.current?.length ?? 0;
         const file = key(row.uri);

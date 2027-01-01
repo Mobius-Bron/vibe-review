@@ -1,4 +1,4 @@
-param([string]$TempRoot=(Join-Path $PSScriptRoot '..\.vscode-test'),[switch]$Features,[string]$ExtensionPath,[switch]$AfterCommit)
+param([string]$TempRoot=(Join-Path $PSScriptRoot '..\.vscode-test'),[switch]$Features,[string]$ExtensionPath,[switch]$AfterCommit,[switch]$LargeReview)
 $ErrorActionPreference='Stop'
 $extension=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 if($ExtensionPath){$extension=(Resolve-Path -LiteralPath $ExtensionPath).Path}
@@ -24,6 +24,10 @@ Invoke-ProbeGit add .
 Invoke-ProbeGit -c user.name=ReviewTest -c user.email=review@example.invalid -c commit.gpgSign=false -c core.hooksPath=.empty-hooks commit -qm initial
 $argsList=@("--user-data-dir=`"$base\state`"","--extensions-dir=`"$base\extensions`"","--extensionDevelopmentPath=`"$extension`"","--extensionTestsPath=`"$PSScriptRoot\host.cjs`"","--disable-workspace-trust","--disable-updates","--disable-telemetry","--skip-welcome","--skip-release-notes","--new-window","`"$folder`"")
 Write-Output "Test data: $base"
+if($LargeReview) {
+  if($Features -or $AfterCommit){throw 'Run the scenarios separately.'}
+  $argsList=$argsList.Replace('host.cjs','largeReview.cjs')
+}
 if($AfterCommit) {
   if($Features){throw 'Run the scenarios separately.'}
   $argsList=$argsList.Replace('host.cjs','afterCommit.cjs')
@@ -33,7 +37,7 @@ if($Features) {
 }
 foreach($pass in 1..(1+[int]$Features.IsPresent)) {
 $process=Start-Process -FilePath $codePath -WindowStyle Hidden -PassThru -ArgumentList $argsList -RedirectStandardOutput "$base\out.log" -RedirectStandardError "$base\err.log"
-if (-not $process.WaitForExit(100000)) {throw 'VS Code host timed out'}
+if (-not $process.WaitForExit(240000)) {throw 'VS Code host timed out'}
 if(Test-Path -LiteralPath "$base\test.log"){Get-Content -LiteralPath "$base\test.log"}
 $expected=if($Features -and $pass -eq 1){'READY FOR RESTART'}else{'ALL HOST TESTS PASSED'}
 if ($process.ExitCode -or -not (Select-String -LiteralPath "$base\test.log" -SimpleMatch $expected -Quiet)) {

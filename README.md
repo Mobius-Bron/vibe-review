@@ -15,7 +15,7 @@
 如果 [GitHub Releases](https://github.com/Mobius-Bron/vibe-review/releases) 的 Assets 中提供了 `.vsix`，可以直接下载安装，无需 Node.js。只有源码压缩包时，请按下一节打包。
 
 1. 按 **Ctrl+Shift+X** 打开扩展面板，点击右上角的 **…**，选择 **从 VSIX 安装…**。
-2. 选中 `vibe-review-0.7.3.vsix` 或对应版本的安装包。
+2. 选中 `vibe-review-0.7.4.vsix` 或对应版本的安装包。
 3. 在扩展面板搜索 `@id:vscodetool.vibe-review`，确认扩展已启用。更新时安装新版 VSIX 即可。若 VS Code 提示重载窗口，请先保存文件并完成当前审查。
 
 ### 从 GitHub 源码安装
@@ -175,12 +175,14 @@ code --install-extension ".\vibe-review-$version.vsix"
 .\test\smoke.ps1
 .\test\smoke.ps1 -Features
 .\test\smoke.ps1 -AfterCommit
+.\test\smoke.ps1 -LargeReview
 .\dev.ps1 package
 ```
 
 - `build` 进行类型检查并生成 `dist/extension.js`。`test` 执行核心逻辑和 Git 读写保护测试。
 - `-Features` 需要先执行 `test`，会启动两个独立的扩展宿主进程验证重启恢复、分支切换、快照、行内审查和多选。拉取测试只在本机临时仓库之间进行。
 - `-AfterCommit` 需要先执行 `test`，会用临时仓库验证部分提交、本地推送、清理失效记录及侧栏复选框。
+- `-LargeReview` 需要先执行 `test`，会在 381 个待审文件上验证仓库批量查询、并发刷新、确认后移除、撤销及后续修改重新出现。
 - `smoke.ps1` 需要 Windows 和可用的 `code.cmd`。它会在 `.vscode-test/` 下创建临时 Git 仓库、独立用户数据和扩展目录，验证侧栏、跳转、确认与打回。测试失败时可在输出的测试目录查看 `test.log`。如果断言读到了「统计中…」，可重新运行以排查异步刷新的时序问题。
 - 发布时，核对 `package.json` 的版本和 [更新记录](https://github.com/Mobius-Bron/vibe-review/blob/master/CHANGELOG.md)，将打包生成的 `.vsix` 作为对应 GitHub Release 的附件上传，方便用户直接安装。
 

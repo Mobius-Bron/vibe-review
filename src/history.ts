@@ -122,7 +122,7 @@ export class History implements v.TreeDataProvider<HistoryNode>, v.Disposable {
     );
   }
 
-  private async collect(manual: boolean) {
+  private async collect(manual: boolean, cycle?: number) {
     const rows = await this.store.reviewRows(manual ? undefined : this.previous.keys());
     const names = new Set(
       [...rows.values()].filter((r) => r.state !== 'staged' && r.state !== 'conflict').map((r) => key(r.uri))
@@ -133,9 +133,21 @@ export class History implements v.TreeDataProvider<HistoryNode>, v.Disposable {
     const ids = await this.store.indexIds(items);
     const skipped: string[] = [];
     let size = 0;
-    for (let i = 0; i < items.length; i += 4) {
+    for (let i = 0; i < items.length; i += 48) {
+      if (cycle !== undefined && cycle !== this.cycle) break;
+      const batch = items.slice(i, i + 48);
+      const versions = await this.store.indexVersions(
+        batch.filter((file) => {
+          const row = rows.get(file);
+          const id = ids.get(file);
+          return (
+            this.previous.get(file)?.id !== id &&
+            !(!manual && id === 'missing' && row?.fresh && !row.staged && !row.dirty)
+          );
+        })
+      );
       await Promise.all(
-        items.slice(i, i + 4).map(async (file) => {
+        batch.map(async (file) => {
           try {
             const uri = v.Uri.file(file);
             if (this.store.preferences.ignored(uri)) return;
@@ -148,10 +160,10 @@ export class History implements v.TreeDataProvider<HistoryNode>, v.Disposable {
                 ? { id: old.id, text: old.before }
                 : !manual && id === 'missing' && row?.fresh && !row.staged && !row.dirty
                   ? { id: 'missing', text: null }
-                  : await this.store.indexVersion(uri, true);
-            if (base.id !== id) throw new Error(changed);
+                  : versions.get(file);
+            if (!base || base.id !== id) throw new Error(changed);
             const after = manual
-              ? (await this.store.snapshot(uri)).current
+              ? (await this.store.snapshot(uri, false, base)).current
               : await readDisk(repo.rootUri.fsPath, file);
             if (manual && same(base.text, after)) return;
             size += (base.text?.length ?? 0) + (after?.length ?? 0);
@@ -178,7 +190,8 @@ export class History implements v.TreeDataProvider<HistoryNode>, v.Disposable {
     await this.sync();
     const head = this.store.headKey(),
       scope = this.active;
-    const next = await this.collect(false);
+    if (cycle !== this.cycle) return;
+    const next = await this.collect(false, cycle);
     if (
       cycle !== this.cycle ||
       scope !== this.store.scope() ||

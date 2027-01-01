@@ -179,7 +179,42 @@ export class Git {
     return excluded;
   }
 
-  private async classifyBlobs(ids: string[]) {
+  // Read the same index versions used by version(), without starting two Git
+  // processes per file. Missing entries still have to pass check-ignore.
+  async versions(files: string[]) {
+    const result = new Map<string, Anchor>();
+    const ids = await this.indexIds(files);
+    const missing = new Map<string, string>();
+    const owners = new Map<string, number[]>();
+    for (const [i, id] of ids.entries()) {
+      if (id === 'missing') missing.set('./' + relative(this.root, files[i]), files[i]);
+      const match = /^100(?:644|755) ([0-9a-f]{40,64})$/.exec(id);
+      if (!match) continue;
+      const oid = match[1];
+      if (!owners.has(oid)) owners.set(oid, []);
+      owners.get(oid)!.push(i);
+    }
+    if (missing.size) {
+      const ignored = await this.read(
+        ['check-ignore', '-z', '--stdin'],
+        [...missing.keys()].join('\0') + '\0'
+      ).catch((err) => {
+        if (err.code === 1) return Buffer.alloc(0);
+        throw err;
+      });
+      for (const name of ignored.toString('utf8').split('\0')) {
+        if (name && !missing.delete(name)) throw new Error('无法核对 Git 忽略规则。');
+      }
+      for (const file of missing.values()) result.set(file, { id: 'missing', text: null });
+    }
+    if (owners.size)
+      await this.classifyBlobs([...owners.keys()], (oid, text) => {
+        for (const i of owners.get(oid)!) result.set(files[i], { id: ids[i], text });
+      });
+    return result;
+  }
+
+  private async classifyBlobs(ids: string[], visit?: (id: string, text: string) => void) {
     // Check object sizes without reading large binary objects into the extension host.
     const info = (await this.read(['cat-file', '--batch-check'], ids.join('\n') + '\n'))
       .toString('ascii')
@@ -201,7 +236,10 @@ export class Git {
           throw new Error('无法读取 Git 文本版本。');
         const next = end + 1 + Number(n);
         if (bytes[next] !== 10) throw new Error('Git 数据不完整。');
-        this.textBlobs.set(oid, supportsBytes(bytes.subarray(end + 1, next)));
+        const data = bytes.subarray(end + 1, next);
+        const supported = supportsBytes(data);
+        this.textBlobs.set(oid, supported);
+        if (supported && visit) visit(oid, data.toString('utf8'));
         pos = next + 1;
       }
       batch = [];
