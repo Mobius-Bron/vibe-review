@@ -1,11 +1,9 @@
-import { type Block, type Content, lines, plain, blocks } from './review';
+import { type Block, type Content, lines, logicalLines, blocks } from './review';
 import type { LineCounts } from './git';
 
 export function fileCounts(before: Content, after: Content, file = ''): LineCounts {
   if (before === null || after === null) {
-    const text = plain(before ?? after);
-    let n = text.length && !text.endsWith('\n') ? 1 : 0;
-    for (let i = 0; i < text.length; i++) if (text[i] === '\n') n++;
+    const n = logicalLines(before ?? after);
     return before === null ? { added: n, removed: 0 } : { added: 0, removed: n };
   }
   const { added, removed } = totals(blocks(before, after, file));
@@ -79,8 +77,9 @@ export interface Chunk {
 
 // Display only nearby context. Always use original hunk indices for decisions.
 export function chunks(base: Content, current: Content, parts: Block[], maxRows = 1800): Chunk[] {
-  const before = lines(base),
-    after = lines(current);
+  const preview = parts.length === 1 && parts[0].wholeReason ? Math.min(maxRows, 400) : undefined;
+  const before = lines(base, preview),
+    after = lines(current, preview);
   const result: Chunk[] = [];
   let budget = maxRows;
   for (const [index, part] of parts.entries()) {

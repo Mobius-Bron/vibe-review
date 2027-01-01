@@ -90,6 +90,7 @@ export class Store {
   private readonly clients = new Map<string, Git>();
   private diskText = new Map<string, boolean>();
   private gitText = new Map<string, boolean>();
+  private sizes = new Map<string, number>();
   touch(uri: v.Uri) {
     this.diskText.delete(key(uri));
     if (uri.scheme === 'file' && !this.preferences.ignored(uri)) this.touched.set(key(uri), Date.now());
@@ -100,6 +101,7 @@ export class Store {
   invalidate() {
     this.diskText = new Map();
     this.gitText = new Map();
+    this.sizes = new Map();
     this.mtimes.clear();
     this.cache.clear();
     this.savedCounts = new Map();
@@ -160,11 +162,13 @@ export class Store {
         // The Git extension can still be scanning when a persisted session loads.
         // An absent UI row alone is not evidence that the worktree is clean.
         const clean = await git.cleanPaths(candidates);
+        const expired = new Set<string>();
         files.forEach((file, i) => {
           if (seen[i] !== this.session.anchors.get(file)) return;
           if (ids[i] !== seen[i]?.id || (clean.has(file) && !docFor(v.Uri.file(file))?.isDirty))
-            this.session.forget(file);
+            expired.add(file);
         });
+        this.session.forgetMany(expired);
       } catch {
         this.checkAnchors = true;
       }
@@ -264,9 +268,12 @@ export class Store {
     const promise = this.git(repo).version(file);
     if (this.cache.size >= 80) this.cache.delete(this.cache.keys().next().value!);
     this.cache.set(file, promise);
-    promise.catch(() => {
+    const evict = () => {
       if (this.cache.get(file) === promise) this.cache.delete(file);
-    });
+    };
+    void promise.then(({ text }) => {
+      if ((text?.length ?? 0) > 2 * 1024 * 1024) evict();
+    }, evict);
     return promise;
   }
 
@@ -365,6 +372,7 @@ export class Store {
 
   async reviewRows(previous?: Iterable<string>) {
     const rows = this.rawRows(previous);
+    const sizes = this.sizes;
     const disk = this.diskText,
       git = this.gitText;
     const tasks = new Map<Git, string[]>();
@@ -378,7 +386,8 @@ export class Store {
       }
       if (!disk.has(file)) {
         try {
-          await readDisk(repo.rootUri.fsPath, file);
+          const text = await readDisk(repo.rootUri.fsPath, file);
+          sizes.set(file, Math.max(sizes.get(file) ?? 0, (text?.length ?? 0) * 2));
           disk.set(file, true);
         } catch (e) {
           // A temporary access error must not silently turn into a permanent exclusion.
@@ -402,7 +411,7 @@ export class Store {
       }
     });
     for (const [client, files] of tasks) {
-      const excluded = await client.excludedFiles(files, heads);
+      const excluded = await client.excludedFiles(files, heads, sizes);
       for (const file of files) {
         git.set(file, !excluded.has(file));
         if (excluded.has(file)) rows.delete(file);
@@ -467,27 +476,52 @@ export class Store {
     this.invalidate();
   }
 
-  // Limit the lifetime of decoded blobs. A failed/missing bulk lookup falls
-  // back to the strict single-file reader, never to an empty baseline.
-  private async withVersions(files: FileRow[], fn: (row: FileRow, anchor?: Anchor) => Promise<void>) {
-    for (let i = 0; i < files.length; i += 48) {
-      const batch = files.slice(i, i + 48);
+  // Limit concurrent work, never eligibility. Use the larger of the disk and
+  // index estimates so a large deletion also runs in a batch of its own.
+  *versionBatches<T>(items: Iterable<T>, pathOf: (item: T) => string) {
+    let batch: T[] = [],
+      bytes = 0;
+    for (const item of items) {
+      const file = pathOf(item);
+      const size = Math.max(
+        this.sizes.get(file) ?? 0,
+        (this.session.anchors.get(file)?.text?.length ?? 0) * 2
+      );
+      if (batch.length && (batch.length >= 48 || bytes + size > 8 * 1024 * 1024)) {
+        yield batch;
+        batch = [];
+        bytes = 0;
+      }
+      batch.push(item);
+      bytes += size;
+    }
+    if (batch.length) yield batch;
+  }
+
+  async withVersions(files: FileRow[], fn: (row: FileRow, anchor?: Anchor) => Promise<void>) {
+    for (const batch of this.versionBatches(files, (r) => key(r.uri))) {
       const versions = await this.indexVersions(batch.map((r) => key(r.uri)));
       await inBatches(batch, (row) => fn(row, versions.get(key(row.uri))));
     }
   }
 
   // Only compare the selected revisions. Never write files or stage anything here.
-  async acceptBatch(rows: FileRow[], expected: ReadonlyMap<string, string> = new Map()) {
+  async acceptBatch(
+    rows: FileRow[],
+    expected: ReadonlyMap<string, string> = new Map(),
+    report?: (phase: string, done: number, total: number) => void
+  ) {
     const selected = rows.filter((row) => row.state === 'pending');
-    if (selected.length > 500) throw new Error('本次超过 500 个文件，请按分组或路径分批确认。');
+    const scope = this.scope(),
+      head = this.headKey();
+    let scanned = 0,
+      verified = 0;
     const candidates = new Map<
       string,
       { uri: v.Uri; version?: number; disk: string; anchor: Anchor; previous?: Anchor }
     >();
     const repos = new Map<Git, string[]>();
     const skipped = new Set<string>();
-    let chars = 0;
     await this.withVersions(selected, async (row, version) => {
       const file = key(row.uri);
       try {
@@ -496,8 +530,6 @@ export class Store {
         const s = await this.snapshot(row.uri, true, version);
         assertFresh(s, expected.get(file));
         if (same(s.base, s.current)) return;
-        chars += s.current?.length ?? 0;
-        if (chars > 16 * 1024 * 1024) return;
         const repo = this.git(this.repo(row.uri));
         if (!repos.has(repo)) repos.set(repo, []);
         repos.get(repo)!.push(file);
@@ -510,9 +542,11 @@ export class Store {
         });
       } catch {
         skipped.add(file);
+      } finally {
+        scanned++;
+        if (scanned % 32 === 0 || scanned === selected.length) report?.('读取', scanned, selected.length);
       }
     });
-    if (chars > 16 * 1024 * 1024) throw new Error('本次内容超过 16M 字符，未确认任何文件。');
     for (const [repo, files] of repos) {
       const ids = await repo.indexIds(files);
       await inBatches(
@@ -524,6 +558,10 @@ export class Store {
               skipped.add(file);
           } catch {
             skipped.add(file);
+          } finally {
+            verified++;
+            if (verified % 32 === 0 || verified === candidates.size)
+              report?.('核对', verified, candidates.size);
           }
         }
       );
@@ -538,41 +576,41 @@ export class Store {
         skipped.add(file);
       if (!skipped.has(file)) accepted.set(file, c.anchor);
     }
+    if (scope !== this.scope() || head !== this.headKey()) throw new Error(changed);
     this.session.acceptMany(accepted);
     return { accepted: accepted.size, skipped: skipped.size, files: [...accepted.keys()] };
   }
 
   async start() {
     await this.refresh();
+    const scope = this.scope(),
+      head = this.headKey();
     const files = [...(await this.reviewRows()).values()].filter(
       (x) => x.state === 'pending' || x.state === 'reviewed'
     );
-    if (files.length > 500) throw new Error('有超过 500 个改动文件，请先在 Git 中整理改动。');
     const snapshots = new Map<string, Anchor>();
     const skipped: string[] = [];
-    let size = 0;
     await this.withVersions(files, async (row, version) => {
       try {
         const s = await this.snapshot(row.uri, true, version);
         assertFresh(s);
-        size += s.current?.length ?? 0;
         const file = key(row.uri);
         const accepted = !!this.session.anchors.get(file)?.accepted && same(s.base, s.current);
-        if (size <= 16 * 1024 * 1024) snapshots.set(file, { id: s.id, text: s.current, accepted });
+        snapshots.set(file, { id: s.id, text: s.current, accepted });
       } catch (e) {
         if (e instanceof Error && e.message.includes('被 Git 忽略')) return;
         skipped.push(v.workspace.asRelativePath(row.uri));
       }
     });
-    if (size > 16 * 1024 * 1024) throw new Error('本轮快照超过 16M 字符，保留原审查基准。');
     if (skipped.length)
       throw new Error(
         '未开始新一轮，无法读取 ' +
           skipped.length +
           ' 个文件（如 ' +
           skipped[0] +
-          '）。请先处理大文件、二进制文件或编码问题。'
+          '）。请检查文件访问权限、文件类型和编码。'
       );
+    if (scope !== this.scope() || head !== this.headKey()) throw new Error(changed);
     this.session.start(snapshots);
     return snapshots.size;
   }

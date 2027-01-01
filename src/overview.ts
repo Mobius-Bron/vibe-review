@@ -275,45 +275,43 @@ export class Overview implements v.Disposable {
   private async scan(version: number) {
     const rows = this.rows;
     const pending = rows.map((row, id) => ({ row, id })).filter((x) => x.row.state === 'pending');
-    let versions = new Map<string, Anchor>();
-    for (let i = 0; i < pending.length; i += 4) {
+    for (const batch of this.store.versionBatches(pending, ({ row }) => key(row.uri))) {
       if (version !== this.version || !this.panel?.visible) return;
-      if (i % 48 === 0) {
-        const paths = pending
-          .slice(i, i + 48)
-          .filter(
-            ({ row }) =>
-              !(row.fresh && !row.dirty && !row.staged) && !this.store.session.anchors.has(key(row.uri))
-          )
-          .map(({ row }) => key(row.uri));
-        versions = await this.store.indexVersions(paths).catch(() => new Map<string, Anchor>());
+      const paths = batch
+        .filter(
+          ({ row }) =>
+            !(row.fresh && !row.dirty && !row.staged) && !this.store.session.anchors.has(key(row.uri))
+        )
+        .map(({ row }) => key(row.uri));
+      const versions = await this.store.indexVersions(paths).catch(() => new Map<string, Anchor>());
+      for (let i = 0; i < batch.length; i += 4) {
         if (version !== this.version || !this.panel?.visible) return;
-      }
-      const list = await Promise.all(
-        pending.slice(i, i + 4).map(async ({ row, id }) => {
-          try {
-            // Already classified as untracked by vscode.git. Actions still re-check the index.
-            if (row.fresh && !row.dirty && !row.staged && !this.store.session.anchors.has(key(row.uri))) {
-              const root = this.store.repo(row.uri).rootUri.fsPath;
-              const disk = await readDisk(root, key(row.uri));
-              const value = totals(blocks(null, disk));
-              if (version === this.version)
-                this.stats.set(key(row.uri), { stamp: token('missing', null, disk, disk), value });
+        const list = await Promise.all(
+          batch.slice(i, i + 4).map(async ({ row, id }) => {
+            try {
+              // Already classified as untracked by vscode.git. Actions still re-check the index.
+              if (row.fresh && !row.dirty && !row.staged && !this.store.session.anchors.has(key(row.uri))) {
+                const root = this.store.repo(row.uri).rootUri.fsPath;
+                const disk = await readDisk(root, key(row.uri));
+                const value = totals(blocks(null, disk));
+                if (version === this.version)
+                  this.stats.set(key(row.uri), { stamp: token('missing', null, disk, disk), value });
+                return { id, value };
+              }
+              const s = await this.store.snapshot(row.uri, false, versions.get(key(row.uri)));
+              const file = key(row.uri),
+                cached = this.stats.get(file);
+              const value = cached?.stamp === s.stamp ? cached.value : totals(changes(s));
+              if (version === this.version) this.stats.set(file, { stamp: s.stamp, value });
               return { id, value };
+            } catch {
+              if (version === this.version) this.stats.delete(key(row.uri));
+              return { id, value: null };
             }
-            const s = await this.store.snapshot(row.uri, false, versions.get(key(row.uri)));
-            const file = key(row.uri),
-              cached = this.stats.get(file);
-            const value = cached?.stamp === s.stamp ? cached.value : totals(changes(s));
-            if (version === this.version) this.stats.set(file, { stamp: s.stamp, value });
-            return { id, value };
-          } catch {
-            if (version === this.version) this.stats.delete(key(row.uri));
-            return { id, value: null };
-          }
-        })
-      );
-      if (version === this.version) this.send({ kind: 'stats', version, list });
+          })
+        );
+        if (version === this.version) this.send({ kind: 'stats', version, list });
+      }
     }
   }
 

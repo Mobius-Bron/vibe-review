@@ -20,13 +20,52 @@ export function same(a: Content, b: Content) {
   return a === b || (a !== null && b !== null && plain(a) === plain(b));
 }
 
-export function lines(value: Content) {
+export function breaks(value: Content) {
+  let count = 0;
+  if (value) for (let i = value.indexOf('\n'); i !== -1; i = value.indexOf('\n', i + 1)) count++;
+  return count;
+}
+
+export function logicalLines(value: Content) {
+  return breaks(value) + (value && value !== '\uFEFF' && !value.endsWith('\n') ? 1 : 0);
+}
+
+export function lines(value: Content, first?: number) {
   // Keep terminators on the lines so a final LF is reviewable.
+  if (first !== undefined && value) {
+    let to = 0;
+    for (let i = 0; i < first; i++) {
+      const end = value.indexOf('\n', to);
+      if (end < 0) {
+        to = value.length;
+        break;
+      }
+      to = end + 1;
+    }
+    value = value.slice(0, to);
+  }
   return plain(value).match(/[^\n]*\n|[^\n]+$/g) ?? [];
+}
+
+// Only the preview has a budget. Whole-file actions always operate on the
+// complete original text, including the part not rendered by the webview.
+export function compactPreview(a: Content, b: Content) {
+  const chars = (a?.length ?? 0) + (b?.length ?? 0);
+  return chars > 8 * 1024 * 1024 || (chars > 250000 && breaks(a) + breaks(b) > 250000);
 }
 
 export function blocks(base: Content, current: Content, file = ''): Block[] {
   if (same(base, current)) return [];
+  if (compactPreview(base, current))
+    return [
+      {
+        oldStart: 0,
+        newStart: 0,
+        removed: logicalLines(base),
+        added: logicalLines(current),
+        wholeReason: '大文本使用精简预览，可查看完整差异并整文件处理',
+      },
+    ];
   const a = lines(base),
     b = lines(current);
   if (!a.length || !b.length) return [{ oldStart: 0, newStart: 0, removed: a.length, added: b.length }];
@@ -146,7 +185,6 @@ export class Session {
     this.reset();
     if (!state) return;
     const scan = new Map(state.anchors);
-    this.checkSize(scan);
     this.started = state.started;
     for (const [key, item] of scan) this.anchors.set(key, item);
     for (const group of [...state.history].reverse()) {
@@ -170,18 +208,22 @@ export class Session {
   }
 
   start(items: Map<string, Anchor>) {
-    this.checkSize(items);
     this.reset();
     for (const [key, item] of items) this.anchors.set(key, item);
     this.started = true;
   }
 
   forget(key: string) {
-    if (!this.anchors.has(key)) return;
+    this.forgetMany(new Set([key]));
+  }
+
+  forgetMany(keys: ReadonlySet<string>) {
+    let removed = false;
+    for (const key of keys) if (this.anchors.delete(key)) removed = true;
+    if (!removed) return;
     this.revision++;
-    this.anchors.delete(key);
     this.history = this.history
-      .map((group) => group.filter((x) => x.key !== key))
+      .map((group) => group.filter((x) => !keys.has(x.key)))
       .filter((group) => group.length);
   }
 
@@ -191,26 +233,16 @@ export class Session {
 
   acceptMany(items: ReadonlyMap<string, Anchor>) {
     if (!items.size) return;
-    const merged = new Map(this.anchors);
     const group: Undo[] = [];
     for (const [key, item] of items) {
       const next = { ...item, accepted: true };
       group.push({ key, previous: this.anchors.get(key), next });
-      merged.set(key, next);
     }
-    this.checkSize(merged);
     this.revision++;
     for (const { key, next } of group) this.anchors.set(key, next);
     this.history.push(group);
-    // Large batches must not multiply the snapshot memory limit by 30.
-    let chars = 0;
-    for (let i = this.history.length - 1; i >= 0; i--) {
-      for (const entry of this.history[i]) chars += entry.previous?.text?.length ?? 0;
-      if (chars > 16 * 1024 * 1024 || this.history.length - i > 30) {
-        this.history.splice(0, i + 1);
-        break;
-      }
-    }
+    // A batch is a single undo operation, regardless of file count or size.
+    if (this.history.length > 30) this.history.splice(0, this.history.length - 30);
   }
 
   undo() {
@@ -224,12 +256,5 @@ export class Session {
       restored.push(key);
     }
     return restored;
-  }
-
-  private checkSize(items: Map<string, Anchor>) {
-    let total = 0;
-    for (const { text } of items.values()) total += text?.length ?? 0;
-    if (total > 16 * 1024 * 1024 || items.size > 500)
-      throw new Error('本轮内容超过 16M 字符或 500 个文件。请先在 Git 中整理改动再开始。');
   }
 }

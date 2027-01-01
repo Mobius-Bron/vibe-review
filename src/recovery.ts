@@ -1,7 +1,7 @@
 import * as v from 'vscode';
 import { checkpoint, type Checkpoint } from './archive';
 import { changed, restoreMissing, readDisk } from './git';
-import { type Content, plain, same } from './review';
+import { type Anchor, type Content, plain, same } from './review';
 import { Store, assertFresh, key, docFor, type FileRow, type Snapshot } from './store';
 
 export interface Plan {
@@ -17,36 +17,24 @@ export async function rejectionPlan(store: Store, rows: FileRow[], expected?: Re
   const files = Array.from(
     new Map(rows.filter((row) => row.state === 'pending').map((row) => [key(row.uri), row])).values()
   );
-  if (files.length > 500) throw new Error('单次最多处理 500 个文件，请分批勾选。');
   const scope = store.scope(),
     head = store.headKey();
-  const plan: Plan[] = [];
-  let size = 0;
-  for (let start = 0; start < files.length; start += 4) {
-    const batch = await Promise.all(
-      files.slice(start, start + 4).map(async (row) => {
-        try {
-          const s = await store.snapshot(row.uri, true);
-          assertFresh(s, expected?.get(key(row.uri)));
-          return s;
-        } catch (e) {
-          throw new Error(
-            v.workspace.asRelativePath(row.uri) +
-              ' 无法安全打回，尚未改动文件。请刷新或只勾选其他文件。' +
-              (e as Error).message
-          );
-        }
-      })
-    );
-    for (const s of batch) {
-      if (same(s.base, s.current)) continue;
-      size += (s.base?.length ?? 0) + (s.current?.length ?? 0);
-      if (size > 32 * 1024 * 1024) throw new Error('超出快照容量，请分批勾选。');
-      plan.push({ s, desired: s.base });
+  const planned = new Map<FileRow, Plan>();
+  await store.withVersions(files, async (row, version) => {
+    try {
+      const s = await store.snapshot(row.uri, true, version);
+      assertFresh(s, expected?.get(key(row.uri)));
+      if (!same(s.base, s.current)) planned.set(row, { s, desired: s.base });
+    } catch (e) {
+      throw new Error(
+        v.workspace.asRelativePath(row.uri) +
+          ' 无法安全打回，尚未改动文件。请刷新或只勾选其他文件。' +
+          (e as Error).message
+      );
     }
-  }
+  });
   if (store.scope() !== scope || store.headKey() !== head) throw new Error(changed);
-  return plan;
+  return files.filter((row) => planned.has(row)).map((row) => planned.get(row)!);
 }
 
 export async function recover(
@@ -64,7 +52,6 @@ export async function recover(
     head = store.headKey();
   const dirty = plan.find((p) => p.s.dirty);
   if (dirty) throw new Error(label(dirty.s) + ' 尚未保存，请先保存后再操作。');
-  if (plan.length > 500) throw new Error('单次操作最多 500 个文件。');
   const names = plan.map(
     ({ s, desired }) =>
       (desired === null ? '移到回收站 ' : s.current === null ? '新建 ' : '替换并保存 ') + label(s)
@@ -80,13 +67,18 @@ export async function recover(
   const checkScope = () => {
     if (scope !== store.scope() || head !== store.headKey()) throw new Error(changed);
   };
-  const check = async (s: Snapshot) => {
+  const check = async (s: Snapshot, version?: Anchor) => {
     checkScope();
-    const now = await store.snapshot(s.uri, true);
+    const now = await store.snapshot(s.uri, true, version);
     assertFresh(now, s.stamp);
     if (now.dirty) throw new Error(changed);
   };
-  for (const { s } of plan) await check(s);
+  // Preflight the entire set before a single backup or write. The write loop
+  // below rechecks the live index and disk separately immediately before each edit.
+  for (const batch of store.versionBatches(plan, (p) => key(p.s.uri))) {
+    const versions = await store.indexVersions(batch.map((p) => key(p.s.uri)));
+    for (const { s } of batch) await check(s, versions.get(key(s.uri)));
+  }
   await backup(
     checkpoint(
       'backup',

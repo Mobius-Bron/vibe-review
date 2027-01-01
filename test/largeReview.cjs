@@ -43,6 +43,8 @@ exports.run = async function () {
       await new Promise((r) => setTimeout(r, 100));
     assert.ok(api.getRepository(uri('example.txt')));
     for (let i = 0; i < 226; i++) fs.writeFileSync(file('test' + i + '.cpp'), 'int old = ' + i + ';\n');
+    const largeText = (prefix) => prefix + '\n' + '0123456789abcdef'.repeat(1114112) + '\n';
+    fs.writeFileSync(file('large.txt'), largeText('baseline'));
     fs.writeFileSync(file('.gitignore'), 'ignore-me.h\n');
     git('add', '.');
     git('commit', '-qm', 'large baseline');
@@ -110,6 +112,57 @@ exports.run = async function () {
     await cmd('refresh');
     assert.deepEqual((await cmd('show')).files, ['test0.cpp']);
     log('PASS accept clears list without altering Git, subsequent edit reappears alone');
+    // Exactly 500 distinct confirmed paths, followed by a one-file action.
+    for (let i = 0; i < 119; i++) fs.writeFileSync(file('more' + i + '.h'), 'int next;\n');
+    await cmd('refresh');
+    assert.deepEqual(await cmd('acceptAll'), { accepted: 120, skipped: 0 });
+    fs.writeFileSync(file('single501.txt'), 'one\n');
+    await cmd('refresh');
+    assert.equal(await cmd('acceptFile', uri('single501.txt')), true);
+    assert.deepEqual((await cmd('show')).files, []);
+    log('PASS the 501st file can be accepted individually');
+    for (let i = 0; i < 600; i++) fs.writeFileSync(file('batch' + i + '.h'), 'int value = ' + i + ';\n');
+    fs.writeFileSync(file('large.txt'), largeText('changed'));
+    await cmd('refresh');
+    assert.equal((await cmd('show')).files.length, 601);
+    const status = git('status', '--porcelain=v1', '-z', '-uall');
+    const point = await cmd('snapshot', 'over 32M characters');
+    const snap = (await cmd('history')).find((x) => x.id === point);
+    assert.equal(snap.files.length, 1102);
+    assert.ok(snap.files.includes('large.txt'));
+    log('PASS 1102-file manual snapshot with a 17 MiB tracked file');
+    const { rejectionPlan, recover } = require('../.test/src/recovery.js');
+    const check = new Store(api);
+    const group = [...(await check.rows()).values()].filter((r) =>
+      /^(batch\d+\.h|large\.txt)$/.test(path.basename(r.uri.fsPath))
+    );
+    const plan = await rejectionPlan(check, group);
+    assert.equal(plan.length, 601);
+    await assert.rejects(
+      recover(
+        check,
+        plan,
+        'test backup',
+        async () => true,
+        async (entry) => {
+          assert.equal(entry.files.length, 601);
+          throw Error('simulated backup failure');
+        }
+      ),
+      /simulated backup failure/
+    );
+    assert.equal(git('status', '--porcelain=v1', '-z', '-uall'), status);
+    log('PASS 601-file reject preflight, backup failure leaves all files intact');
+    assert.equal(await cmd('selectAll'), 601);
+    assert.deepEqual(await cmd('acceptSelected'), { accepted: 601, skipped: 0 });
+    assert.deepEqual((await cmd('show')).files, []);
+    assert.equal(await cmd('undo'), 601);
+    assert.equal((await cmd('show')).files.length, 601);
+    assert.equal(await cmd('start'), 1102);
+    assert.equal(await cmd('selectAll'), 0);
+    assert.equal(git('status', '--porcelain=v1', '-z', '-uall'), status);
+    assert.equal(fs.readFileSync(file('large.txt'), 'utf8'), largeText('changed'));
+    log('PASS 601-file selection and one undo, new round protects 1102 files, Git unchanged');
     log('ALL HOST TESTS PASSED');
   } catch (e) {
     log('FAIL ' + e.stack);

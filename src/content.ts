@@ -73,12 +73,9 @@ export function isBinaryPath(file: string) {
   return binaryExtensions.has(extname(file).slice(1).toLowerCase());
 }
 
-export const limit = 1024 * 1024;
-export const tooLarge = '文件超过 1 MiB，请使用 VS Code 源代码管理查看。';
 export class UnsupportedContent extends Error {}
 
 export function decode(data: Buffer) {
-  if (data.length > limit) throw new UnsupportedContent(tooLarge);
   if (data.includes(0) || !isUtf8(data))
     throw new UnsupportedContent('仅支持 UTF-8 文本，已跳过二进制文件或其他编码。');
   const value = data.toString('utf8');

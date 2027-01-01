@@ -1,5 +1,5 @@
-import { decode, limit, tooLarge, UnsupportedContent, supportsBytes } from './content';
-export { decode, tooLarge } from './content';
+import { decode, UnsupportedContent } from './content';
+export { decode } from './content';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import * as path from 'node:path';
@@ -29,7 +29,27 @@ export function parseNumstat(output: string) {
 }
 
 export function token(...values: (string | null)[]) {
-  return createHash('sha256').update(JSON.stringify(values)).digest('hex');
+  // Match the v1 JSON representation without building a second copy of the
+  // entire file (often repeated as both editor and disk content).
+  const hash = createHash('sha256').update('[');
+  const span = 256 * 1024;
+  for (const [i, value] of values.entries()) {
+    if (i) hash.update(',');
+    if (value === null || value.length <= span) {
+      hash.update(JSON.stringify(value));
+      continue;
+    }
+    hash.update('"');
+    for (let start = 0; start < value.length; ) {
+      let end = Math.min(start + span, value.length);
+      // JSON escapes an unmatched high surrogate. Keep a pair together.
+      if (end < value.length && /[\uD800-\uDBFF]/.test(value[end - 1])) end--;
+      hash.update(JSON.stringify(value.slice(start, end)).slice(1, -1));
+      start = end;
+    }
+    hash.update('"');
+  }
+  return hash.update(']').digest('hex');
 }
 
 export function relative(root: string, file: string) {
@@ -50,7 +70,6 @@ export async function readDisk(root: string, file: string): Promise<Content> {
     if (stat.isSymbolicLink()) throw new UnsupportedContent('跳过符号链接和目录联接。');
     if (cursor === path.normalize(file)) {
       if (!stat.isFile()) throw new UnsupportedContent('仅支持常规文件。');
-      if (stat.size > limit) throw new UnsupportedContent(tooLarge);
     }
   }
   const bytes = await fs.readFile(file).catch(missing);
@@ -71,38 +90,32 @@ export async function restoreMissing(root: string, file: string, value: string) 
 
 export class Git {
   // Only cache immutable object IDs and their classification, never the file contents.
-  private readonly textBlobs = new Map<string, boolean>();
+  private readonly textBlobs = new Map<string, number>();
   constructor(
     readonly executable: string,
     readonly root: string
   ) {}
 
-  private async read(args: string[], input?: string, maxBuffer = limit + 1) {
-    try {
-      const flags = args[0] === 'check-ignore' ? [] : ['--literal-pathspecs'];
-      const processResult = execute(
-        this.executable,
-        ['--no-optional-locks', '-c', 'core.fsmonitor=false', ...flags, ...args],
-        {
-          cwd: this.root,
-          encoding: 'buffer',
-          windowsHide: true,
-          maxBuffer,
-          timeout: 10000,
-          env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1' },
-        }
-      );
-      if (input !== undefined) {
-        const stdin = processResult.child.stdin!;
-        stdin.on('error', () => {}); // A failed Git process may close its pipe early.
-        stdin.end(input);
+  private async read(args: string[], input?: string, maxBuffer = Infinity) {
+    const flags = args[0] === 'check-ignore' ? [] : ['--literal-pathspecs'];
+    const processResult = execute(
+      this.executable,
+      ['--no-optional-locks', '-c', 'core.fsmonitor=false', ...flags, ...args],
+      {
+        cwd: this.root,
+        encoding: 'buffer',
+        windowsHide: true,
+        maxBuffer,
+        timeout: args[0] === 'cat-file' || args[0] === 'diff' ? 120000 : 10000,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1' },
       }
-      return (await processResult).stdout;
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER')
-        throw new UnsupportedContent(tooLarge);
-      throw e;
+    );
+    if (input !== undefined) {
+      const stdin = processResult.child.stdin!;
+      stdin.on('error', () => {}); // A failed Git process may close its pipe early.
+      stdin.end(input);
     }
+    return (await processResult).stdout;
   }
 
   async version(file: string, head = false): Promise<Anchor> {
@@ -129,7 +142,7 @@ export class Git {
 
   // A deleted file has no bytes to inspect on disk. Check the index and, for
   // staged changes, HEAD as well. Use NUL-delimited paths and batched blob reads.
-  async excludedFiles(files: string[], checkHead: ReadonlySet<string>) {
+  async excludedFiles(files: string[], checkHead: ReadonlySet<string>, sizes?: Map<string, number>) {
     const paths = new Map(files.map((file) => [relative(this.root, file), file]));
     const excluded = new Set<string>();
     for (const names of this.batches(files)) {
@@ -172,8 +185,13 @@ export class Git {
       }
       const unknown = [...blobs.keys()].filter((id) => !this.textBlobs.has(id));
       if (unknown.length) await this.classifyBlobs(unknown);
-      for (const [oid, owners] of blobs)
-        if (this.textBlobs.get(oid) === false) for (const file of owners) excluded.add(file);
+      for (const [oid, owners] of blobs) {
+        const bytes = this.textBlobs.get(oid)!;
+        for (const file of owners) {
+          if (bytes < 0) excluded.add(file);
+          else if (sizes) sizes.set(file, Math.max(sizes.get(file) ?? 0, bytes));
+        }
+      }
       if (this.textBlobs.size > 10000) this.textBlobs.clear();
     }
     return excluded;
@@ -215,7 +233,7 @@ export class Git {
   }
 
   private async classifyBlobs(ids: string[], visit?: (id: string, text: string) => void) {
-    // Check object sizes without reading large binary objects into the extension host.
+    // Size the Git batches before requesting the actual blob contents.
     const info = (await this.read(['cat-file', '--batch-check'], ids.join('\n') + '\n'))
       .toString('ascii')
       .split('\n');
@@ -237,9 +255,14 @@ export class Git {
         const next = end + 1 + Number(n);
         if (bytes[next] !== 10) throw new Error('Git 数据不完整。');
         const data = bytes.subarray(end + 1, next);
-        const supported = supportsBytes(data);
-        this.textBlobs.set(oid, supported);
-        if (supported && visit) visit(oid, data.toString('utf8'));
+        try {
+          const text = decode(data);
+          this.textBlobs.set(oid, data.length);
+          visit?.(oid, text);
+        } catch (e) {
+          if (!(e instanceof UnsupportedContent)) throw e;
+          this.textBlobs.set(oid, -1);
+        }
         pos = next + 1;
       }
       batch = [];
@@ -248,11 +271,9 @@ export class Git {
     for (const [i, oid] of ids.entries()) {
       const [id, type, n] = (info[i] ?? '').split(' ');
       if (id !== oid || type !== 'blob' || !/^\d+$/.test(n)) throw new Error('无法读取 Git 文件大小。');
-      if (Number(n) > limit) {
-        this.textBlobs.set(oid, false);
-        continue;
-      }
-      if (size + Number(n) > 4 * limit) await flush();
+      // This is a batching target, never a file eligibility limit. A larger
+      // blob occupies one batch of its own, including deleted files.
+      if (size + Number(n) > 4 * 1024 * 1024) await flush();
       batch.push(oid);
       size += Number(n);
     }

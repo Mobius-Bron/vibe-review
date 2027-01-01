@@ -1,7 +1,7 @@
 import * as v from 'vscode';
 import { basename } from 'node:path';
 import { changed, restoreMissing } from './git';
-import { advance, oldLines, plain, same, type Block } from './review';
+import { advance, breaks, compactPreview, oldLines, plain, same, type Block } from './review';
 import {
   assertFresh,
   changes,
@@ -429,6 +429,7 @@ class Workbench {
       const { uri, index, stamp } = target(arg);
       const s = await this.store.snapshot(uri, true);
       assertFresh(s, stamp);
+      if (compactPreview(s.base, s.current)) return this.editors.open(s, index);
       await this.inline.open(s, index);
     });
     command('fold', (arg) => {
@@ -685,7 +686,10 @@ class Workbench {
         location: rows.length > 20 ? v.ProgressLocation.Notification : v.ProgressLocation.Window,
         title: '正在确认 ' + rows.length + ' 个文件',
       },
-      () => this.store.acceptBatch(rows, subset?.expected)
+      (progress) =>
+        this.store.acceptBatch(rows, subset?.expected, (phase, done, total) => {
+          if (rows.length > 20) progress.report({ message: phase + ' ' + done + ' / ' + total });
+        })
     );
     await this.confirmed(files);
     if (result.skipped) {
@@ -767,14 +771,14 @@ class Workbench {
     const uri = review ?? (editor ? currentFile(editor.document.uri) : undefined);
     const from = uri ? pending.findIndex((r) => key(r.uri) === key(uri)) : -1;
     const openAt = async (s: Snapshot, index: number, parts: Block[]) => {
-      if (review) await this.editors.open(s, index);
+      if (review || (inline && compactPreview(s.base, s.current))) await this.editors.open(s, index);
       else if (inline) {
         if (uri && key(uri) === key(s.uri)) this.inline.advance(s.uri, index);
         else await this.inline.open(s, index);
       } else {
         const part = parts[index];
         const pos = s.current === null ? part.oldStart : part.newStart;
-        const line = Math.min(pos, plain(s.current ?? s.base).split('\n').length - 1);
+        const line = Math.min(pos, breaks(s.current ?? s.base));
         if (
           editor &&
           editor.document.uri.fsPath === key(s.uri) &&

@@ -89,8 +89,9 @@ export class Highlights implements v.Disposable {
             marks: v.Range[] = [],
             ends: v.Range[] = [];
           const showPreview = !left && !isDiff(editor);
-          const before = showPreview ? lines(s.base) : [];
-          for (const part of changes(s)) {
+          const parts = changes(s);
+          const before = showPreview ? lines(s.base, parts[0]?.wholeReason ? 20 : undefined) : [];
+          for (const part of parts) {
             if (left) {
               if (part.removed) removed.push(span(doc, part.oldStart, part.removed));
               continue;

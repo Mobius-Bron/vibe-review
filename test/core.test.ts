@@ -7,7 +7,7 @@ import * as path from 'node:path';
 import { Session, advance, blocks, lineOf, oldLines, plain, same, withStyle, lines } from '../src/review';
 import { chunks, totals, removedPreview, fileCounts, countLabel } from '../src/presentation';
 import { parseNumstat } from '../src/git';
-import { isBinaryPath, supportsBytes, limit } from '../src/content';
+import { isBinaryPath, supportsBytes } from '../src/content';
 
 test('skip UE packages and binary images, keep editable project and shader sources', () => {
   for (const file of [
@@ -49,7 +49,7 @@ test('detect unexpected binary content without relying on a filename or NUL in t
     Buffer.from('x'.repeat(15000) + '\0'),
     Buffer.from('GIF89a'),
     Buffer.from('version https://git-lfs.github.com/spec/v1\noid sha256:123\n'),
-    Buffer.alloc(limit + 1, 65),
+    Buffer.concat([Buffer.alloc(2 * 1024 * 1024, 65), Buffer.from([0])]),
   ])
     assert.ok(!supportsBytes(data));
   for (const text of ['', '\t中文😀\r\n', '<svg/>', '\uFEFF# 测试\n', '{}', 'contains the word binary'])
@@ -255,7 +255,7 @@ test('a batch is one reversible change and keeps earlier partial decisions', () 
   assert.equal(session.canUndo, false);
 });
 
-test('invalidating one staged path preserves the rest of a batch undo; oversized batches are atomic', () => {
+test('single and bulk approvals after 500 anchors remain independent undo operations', () => {
   const session = new Session();
   const item = { id: 'a', text: 'text' };
   session.acceptMany(
@@ -265,16 +265,24 @@ test('invalidating one staged path preserves the rest of a batch undo; oversized
     ])
   );
   session.forget('b');
-  assert.throws(() => session.acceptMany(new Map(Array.from({ length: 501 }, (_, i) => [String(i), item]))));
+  session.acceptMany(new Map(Array.from({ length: 499 }, (_, i) => [String(i), item])));
+  assert.equal(session.anchors.size, 500);
+  session.accept('one-more', item);
+  assert.equal(session.anchors.size, 501);
+  session.acceptMany(new Map(Array.from({ length: 2048 }, (_, i) => ['other' + i, item])));
+  assert.equal(session.anchors.size, 2549);
+  assert.equal(session.undo().length, 2048);
+  assert.deepEqual(session.undo(), ['one-more']);
+  assert.equal(session.undo().length, 499);
   assert.equal(session.anchors.size, 1);
   assert.deepEqual(session.undo(), ['a']);
   assert.equal(session.anchors.size, 0);
 });
 
-test('binary, non-UTF-8, oversize, LFS and external paths are refused', () => {
+test('large UTF-8 content is supported while binary, invalid UTF-8, LFS and external paths are refused', () => {
   assert.throws(() => decode(Buffer.from('a\0b')));
   assert.throws(() => decode(Buffer.from([0x81, 0xfe])));
-  assert.throws(() => decode(Buffer.alloc(1024 * 1024 + 1, 65)));
+  assert.equal(decode(Buffer.alloc(1024 * 1024 + 1, 65)).length, 1024 * 1024 + 1);
   assert.throws(() => decode(Buffer.from('version https://git-lfs.github.com/spec/v1\n')));
   assert.throws(() => relative(process.cwd(), path.resolve('..', 'elsewhere.txt')));
   assert.throws(() => relative(process.cwd(), path.resolve('.git', 'config')));
@@ -338,7 +346,7 @@ test('Git index differs from HEAD, literal Chinese paths, ignored files and rest
       ['gone.unknown', Buffer.from('x'.repeat(16000) + '\0')],
       ['staged-deletion', Buffer.from([0xfe, 0x80])],
       ['text-over-binary', Buffer.from([0, 11, 1])],
-      ['big.raw', Buffer.alloc(limit + 1, 32)],
+      ['big.txt', Buffer.alloc(5 * 1024 * 1024 + 1, 32)],
       ['index-only', Buffer.from('text\n')],
       ['zero.txt', Buffer.alloc(0)],
       ['tracked.opaque', Buffer.from('printable bytes')],
@@ -373,7 +381,6 @@ test('Git index differs from HEAD, literal Chinese paths, ignored files and rest
         'gone.unknown',
         'staged-deletion',
         'text-over-binary',
-        'big.raw',
         'index-only',
         'tracked.opaque',
         'binary-pointer',
@@ -381,6 +388,9 @@ test('Git index differs from HEAD, literal Chinese paths, ignored files and rest
       ].sort()
     );
     assert.deepEqual(await repo.excludedFiles(files, new Set(files)), unsupported);
+    const big = path.join(dir, 'big.txt');
+    assert.equal((await repo.version(big)).text!.length, 5 * 1024 * 1024 + 1);
+    assert.equal((await repo.versions([big])).get(big)?.text?.length, 5 * 1024 * 1024 + 1);
   } finally {
     if (path.dirname(dir) === folder && path.basename(dir).startsWith('probe-'))
       await fs.rm(dir, { recursive: true, force: true });

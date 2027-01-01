@@ -1,7 +1,7 @@
 import * as path from 'node:path';
 import * as v from 'vscode';
 import { changes, key, docFor, Store, type FileRow, type Snapshot } from './store';
-import { label, lineOf, plain, type Block } from './review';
+import { breaks, label, lineOf, plain, type Block } from './review';
 import { countLabel } from './presentation';
 import { groupFiles, type ChangeKind } from './groups';
 import { inlineScheme } from './inline';
@@ -326,7 +326,7 @@ export class ReviewTree implements v.TreeDataProvider<ReviewNode> {
     if (node.kind !== 'file' || node.state !== 'pending') return [];
     try {
       const s = await this.store.snapshot(node.uri);
-      const lineCount = plain(s.current).split('\n').length;
+      const lineCount = breaks(s.current) + 1;
       const parts = changes(s);
       if (parts[0]?.wholeReason)
         return [{ kind: 'info', message: parts[0].wholeReason + '，请按整文件处理。' }];
@@ -421,7 +421,7 @@ export class Editors implements v.CodeLensProvider, v.TextDocumentContentProvide
     if (index !== undefined) {
       const block = changes(s)[index];
       if (block) {
-        const n = lineOf(block, plain(s.current).split('\n').length);
+        const n = lineOf(block, breaks(s.current) + 1);
         options.selection = new v.Range(n, 0, n, 0);
       }
     }

@@ -129,13 +129,10 @@ export class History implements v.TreeDataProvider<HistoryNode>, v.Disposable {
     );
     const result = new Map<string, FileVersion>();
     const items = [...names];
-    if (items.length > 500) throw new Error('修改文件超过 500 个，请先配置忽略规则。');
     const ids = await this.store.indexIds(items);
     const skipped: string[] = [];
-    let size = 0;
-    for (let i = 0; i < items.length; i += 48) {
+    for (const batch of this.store.versionBatches(items, (file) => file)) {
       if (cycle !== undefined && cycle !== this.cycle) break;
-      const batch = items.slice(i, i + 48);
       const versions = await this.store.indexVersions(
         batch.filter((file) => {
           const row = rows.get(file);
@@ -166,14 +163,13 @@ export class History implements v.TreeDataProvider<HistoryNode>, v.Disposable {
               ? (await this.store.snapshot(uri, false, base)).current
               : await readDisk(repo.rootUri.fsPath, file);
             if (manual && same(base.text, after)) return;
-            size += (base.text?.length ?? 0) + (after?.length ?? 0);
-            if (size <= 32 * 1024 * 1024) result.set(file, { file, id: base.id, before: base.text, after });
+            if (old && old.id === base.id && after === old.after) result.set(file, old);
+            else result.set(file, { file, id: base.id, before: base.text, after });
           } catch {
             skipped.push(file);
           }
         })
       );
-      if (size > 32 * 1024 * 1024) throw new Error('快照内容超过 32M 字符，请先配置忽略规则。');
     }
     if (manual && skipped.length)
       throw new Error(

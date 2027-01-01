@@ -2,8 +2,12 @@ import { test } from 'node:test';
 import { strict as assert } from 'node:assert';
 import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
+import { createHash } from 'node:crypto';
+import { gzipSync } from 'node:zlib';
+import { token } from '../src/git';
 import { Archive, checkpoint, changesSince, comparePoints, retain, type FileVersion } from '../src/archive';
-import { Session } from '../src/review';
+import { blocks, Session } from '../src/review';
+import { chunks } from '../src/presentation';
 import { unify } from '../src/unified';
 
 const initial = { id: 'abc', text: 'one' };
@@ -46,6 +50,75 @@ test('compressed archive restores partial decisions, reopening and undo by branc
       await fs.rm(dir, { recursive: true, force: true });
   }
 });
+test('migrate 500 saved approvals, then persist and undo a large single file and batch', async () => {
+  const root = path.resolve('.test');
+  const dir = await fs.mkdtemp(path.join(root, 'archive-'));
+  try {
+    const scope = 'legacy';
+    const vault = new Archive(dir);
+    const old = new Session();
+    old.acceptMany(new Map(Array.from({ length: 500 }, (_, i) => [String(i), initial])));
+    const legacy = { schema: 1, entries: [], review: old.serialize() };
+    const legacyFile = path.join(
+      dir,
+      createHash('sha256')
+        .update(JSON.stringify([scope]))
+        .digest('hex') + '.json.gz'
+    );
+    await fs.writeFile(legacyFile, gzipSync(JSON.stringify(legacy)));
+    const s = new Session();
+    s.load((await vault.read(scope)).review);
+    assert.equal(s.anchors.size, 500);
+    const big = 'a'.repeat(256 * 1024 - 1) + '🙌\r\n"\\中文\n' + 'X'.repeat(17 * 1024 * 1024);
+    assert.equal(
+      token(big, null, ''),
+      createHash('sha256')
+        .update(JSON.stringify([big, null, '']))
+        .digest('hex')
+    );
+    s.accept('large', { id: 'large', text: big });
+    const batch = new Map(
+      Array.from({ length: 1200 }, (_, i) => ['new' + i, { id: 'missing', text: 'line ' + i }])
+    );
+    batch.set('large', { id: 'large', text: 'new' });
+    s.acceptMany(batch);
+    const backup = checkpoint('backup', 'large', '中国', [
+      f('large', big, big),
+      f('empty', null, ''),
+      ...Array.from(batch, ([name, a]) => f(name, null, a.text)),
+    ]);
+    backup.point = backup.files;
+    const entries = retain([backup], 30);
+    assert.equal(entries.length, 1);
+    await vault.write(scope, { entries, review: s.serialize() });
+    const read = await new Archive(dir).read(scope);
+    assert.equal(read.entries[0].files[0].after, big);
+    assert.equal(read.entries[0].files[1].after, '');
+    assert.equal(read.entries[0].files[1].before, null);
+    const reopened = new Session();
+    reopened.load(read.review);
+    assert.equal(reopened.anchors.size, 1701);
+    assert.equal(reopened.undo().length, 1201);
+    assert.equal(reopened.anchors.get('large')?.text, big);
+    assert.deepEqual(reopened.undo(), ['large']);
+    assert.equal(reopened.anchors.size, 500);
+    assert.equal(reopened.undo().length, 500);
+  } finally {
+    if (path.dirname(dir) === root && path.basename(dir).startsWith('archive-'))
+      await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('high line counts keep the original whole-file action with a bounded preview', () => {
+  const text = 'x\n'.repeat(600000);
+  const edits = blocks(null, text);
+  assert.equal(edits[0].added, 600000);
+  assert.ok(edits[0].wholeReason);
+  const preview = chunks(null, text, edits)[0];
+  assert.equal(preview.rows.length, 400);
+  assert.equal(preview.skipped, 599600);
+});
+
 test('Git baseline changes stay out of history while concurrent local edits survive', () => {
   const old = new Map([
     ['a', f('a', 'old', 'edit')],
